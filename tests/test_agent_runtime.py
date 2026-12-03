@@ -29,6 +29,45 @@ class TestAgentRuntime(unittest.TestCase):
         self.assertEqual((reply, steps), ("回答", []))
         execute.assert_not_called()
 
+    def test_previous_failed_work_is_given_as_status_not_success(self):
+        previous = {"status": "failed", "request": "生成 demo.py", "reason": "运行失败",
+                    "tool_steps": [{"name": "workspace_action",
+                                    "arguments": '{"operation":"write","path":"demo.py"}',
+                                    "result": {"action": "created"}}]}
+        with patch.object(agent_tools, "request_stream_message",
+                          return_value=N(content="继续", tool_calls=[])) as model:
+            agent_tools.run_agent(None, [], None, previous_attempt=previous)
+        system = model.call_args.args[1][0]["content"]
+        self.assertIn("执行失败", system)
+        self.assertIn("demo.py", system)
+        self.assertIn("核实工作文件", system)
+
+    def test_workspace_project_can_be_created_and_started_in_one_turn(self):
+        actions = []
+        responses = [
+            N(content=None, tool_calls=[call("workspace_action", {
+                "operation": "mkdir", "path": "demo", "purpose": "创建项目目录"})]),
+            N(content=None, tool_calls=[call("workspace_action", {
+                "operation": "write", "path": "demo/main.py", "purpose": "生成入口",
+                "content": "print('hello')", "expected_sha256": None})]),
+            N(content=None, tool_calls=[call("workspace_action", {
+                "operation": "run", "path": "demo", "purpose": "启动项目",
+                "runtime": "python", "run_action": "start", "entry": "main.py"})]),
+            N(content="已创建并启动", tool_calls=[]),
+        ]
+        def workspace_action(args):
+            actions.append(args)
+            return {"action": args["operation"], "running": args["operation"] == "run"}
+        with (patch.object(agent_tools, "request_stream_message", side_effect=responses) as model,
+              patch.object(agent_tools, "append_record")):
+            reply, steps = agent_tools.run_agent(None, [], None,
+                workspace_request=workspace_action)
+        self.assertEqual(reply, "已创建并启动")
+        self.assertEqual([item["operation"] for item in actions], ["mkdir", "write", "run"])
+        self.assertEqual(len(steps), 3)
+        self.assertIn("workspace_action", [tool["function"]["name"]
+            for tool in model.call_args.args[2]])
+
     def test_events_duration_and_markdown_share_real_result(self):
         events = []
         responses = [N(content=None, tool_calls=[call()]), N(content="回答", tool_calls=[])]
@@ -51,7 +90,7 @@ class TestAgentRuntime(unittest.TestCase):
         execute.assert_not_called()
         self.assertIsNone(steps[0]["duration_ms"])
 
-    def test_model_ignoring_final_none_is_stopped_at_twelve_rounds(self):
+    def test_model_ignoring_final_none_is_stopped_at_round_limit(self):
         # 每轮均提出工具调用，连最后一轮也不服从 none，必须明确失败。
         with (
             patch.object(agent_tools, "MAX_TOOL_CALLS", 100),
@@ -61,9 +100,9 @@ class TestAgentRuntime(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 agent_tools.run_agent(None, [], None)
-        self.assertEqual(model.call_count, 12)
+        self.assertEqual(model.call_count, 22)
         self.assertEqual(model.call_args.args[3], "none")
-        self.assertEqual(execute.call_count, 11)
+        self.assertEqual(execute.call_count, 21)
 
     def test_unexpected_tool_exception_is_not_faked_as_success(self):
         with patch.object(agent_tools, "request_stream_message", return_value=N(content=None, tool_calls=[call()])), patch.object(agent_tools, "execute_tool", side_effect=RuntimeError("模拟工具异常")), patch.object(agent_tools, "append_record"):

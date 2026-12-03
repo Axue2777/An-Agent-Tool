@@ -69,10 +69,14 @@ class TestApiSettings(unittest.TestCase):
         self.assertNotIn("private-ds-sentinel", response.text)
         self.assertNotIn("deepseek_key", response.json())
 
-    def test_deepseek_cannot_enable_search(self):
-        response = self.save(search_enabled=True)
-        self.assertEqual(response.status_code, 422)
-        self.assertEqual(self.vault.values, {})
+    def test_deepseek_can_enable_zhipu_search_with_separate_key(self):
+        response = self.save(search_enabled=True, deepseek_key="ds-secret",
+                             zhipu_key="search-secret")
+        self.assertEqual(response.status_code, 200)
+        self.assertTrue(response.json()["search_configured"])
+        self.assertFalse(response.json()["share_chat_key"])
+        self.assertEqual(settings.chat_key(settings.load_settings()), "ds-secret")
+        self.assertEqual(settings.search_key(settings.load_settings()), "search-secret")
 
     def test_multiple_providers_and_keys_survive_fresh_vault_instance(self):
         response = self.save(
@@ -130,11 +134,11 @@ class TestApiSettings(unittest.TestCase):
         self.assertEqual(settings.chat_key(config), "chat-secret")
         self.assertEqual(settings.search_key(config), "chat-secret")
 
-    def test_old_deepseek_settings_cannot_expose_search(self):
+    def test_old_deepseek_settings_without_zhipu_key_cannot_search(self):
         old = settings.Settings(provider="deepseek", search_enabled=True,
                                 search_key="legacy-search-key")
         self.assertEqual(settings.search_key(old), "")
-        self.assertFalse(settings.public_settings(old)["search_enabled"])
+        self.assertTrue(settings.public_settings(old)["search_enabled"])
         self.assertFalse(settings.public_settings(old)["search_configured"])
 
     def test_deepseek_search_test_is_rejected_before_network(self):

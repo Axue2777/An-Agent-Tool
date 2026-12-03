@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field, field_validator
 from typing import Literal
 from uuid import UUID, uuid4
 from chat_records import append_record,RECORDS
+from workspace_bridge import WorkspaceBridge
 from agent_tools import run_agent
 from fastapi.responses import FileResponse
 from pathlib import Path
@@ -34,7 +35,8 @@ from database import (
     rename_conversation,
     delete_conversation,
     get_recent_messages,
-    update_persona, save_attachment, list_attachments, delete_attachment,
+    get_previous_attempt,
+    update_persona, update_chat_formats, save_attachment, list_attachments, delete_attachment,
 )
 from creative_tools import analyze_image
 from api_settings import (
@@ -56,6 +58,7 @@ init_db()
 
 # 保存正在运行的任务：任务编号对应一个停止信号。
 active_tasks: dict[str, Event] = {}
+workspace_bridge = WorkspaceBridge()
 
 # 保护任务列表，避免不同线程同时修改。
 task_lock = Lock()
@@ -63,7 +66,9 @@ task_lock = Lock()
 
 # 使用专门的异常区分“用户停止”和“程序出错”。
 class TaskCancelled(Exception):
-    pass
+    def __init__(self, message, tool_steps=None):
+        super().__init__(message)
+        self.tool_steps = tool_steps or []
 
 
 # 生成过程中主动检查；收到停止信号后退出后续执行。
@@ -117,6 +122,20 @@ class ChatRequest(BaseModel):
     thinking: bool = False
     # 附件编号单独传递，避免把技术编号塞到用户的聊天输入框。
     attachment_ids: list[UUID] = Field(default_factory=list, max_length=20)
+    # 每轮由桌面端在用户批准后提交；不从浏览器路径直接读取系统文件。
+    project_context: dict | None = None
+    workspace_enabled: bool = False
+
+    @field_validator("project_context")
+    @classmethod
+    def limit_project_context(cls, value):
+        if value is not None:
+            if not isinstance(value, dict) or not isinstance(value.get("project_name"), str) \
+                    or not isinstance(value.get("files"), list) \
+                    or len(value["files"]) > 40 \
+                    or len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 120_000:
+                raise ValueError("项目快照过大或格式无效")
+        return value
 
 # 历史列表只返回会话信息，避免每次加载所有消息。
 @app.get("/chat/history", tags=["聊天历史"])
@@ -162,6 +181,11 @@ class PersonaRequest(BaseModel):
     assistant_name: str = Field(default="助手", min_length=1, max_length=30)
 
 
+class ChatFormatRequest(BaseModel):
+    input_format: Literal["markdown", "plain"] = "markdown"
+    output_format: Literal["markdown", "plain", "json"] = "markdown"
+
+
 # 不传请求体时仍创建普通聊天；传入标题和角色时一起保存。
 @app.post("/chat/history", tags=["聊天历史"], status_code=201)
 def create_chat(request: CreateChatRequest | None = None):
@@ -197,6 +221,14 @@ def change_assistant(conversation_id: UUID, request: PersonaRequest):
     return {"id": str(conversation_id), "persona": persona, "assistant_name": name}
 
 
+@app.patch("/chat/history/{conversation_id}/formats", tags=["聊天历史"])
+def change_chat_formats(conversation_id: UUID, request: ChatFormatRequest):
+    """当前聊天独立保存格式，其他聊天不受影响。"""
+    if not update_chat_formats(conversation_id, request.input_format, request.output_format):
+        raise HTTPException(404, "聊天记录不存在")
+    return {"id": str(conversation_id), **request.model_dump()}
+
+
 # 删除数据库中的会话和消息，保留磁盘上的 Markdown 文件。
 @app.delete("/chat/history/{conversation_id}", tags=["聊天历史"])
 def delete_chat(conversation_id: UUID):
@@ -206,27 +238,30 @@ def delete_chat(conversation_id: UUID):
 
 # 普通 HTTP 请求不传回调；事件流接口通过它接收进度。
 # 统一处理聊天、工具调用和 Markdown 记录，供两个接口复用。
-def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=None):
+def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=None,
+                 workspace_request=None):
     if request.messages[-1].role != "user":
         raise HTTPException(status_code=422, detail="最后一条必须是用户消息")
     # 一轮聊天使用同一份配置，生成中途保存设置不会混用不同的密钥。
     config = settings if settings is not None else load_settings()
     require_chat(config)
-    # 即使旧设置曾开启搜索，DeepSeek 会话也不能获得智谱搜索工具。
-    use_search = config.provider == "zhipu" and request.web_search and config.search_enabled
+    # 联网搜索使用独立智谱密钥，可与当前聊天模型组合。
+    use_search = request.web_search and config.search_enabled
     if use_search and not search_key(config):
         raise HTTPException(422, "请在 API 设置中填写智谱密钥，或关闭联网搜索。")
     conversation_id = request.conversation_id or uuid4()
     chat_info = get_conversation(conversation_id)
     persona = chat_info["persona"] if chat_info else ""
     assistant_name = chat_info["assistant_name"] if chat_info else "助手"
+    input_format = chat_info["input_format"] if chat_info else "markdown"
+    output_format = chat_info["output_format"] if chat_info else "markdown"
     # 只追加本轮最新消息，不将浏览器提交的整段历史重复写库。
-    message_id = save_user_message(conversation_id, request.messages[-1].content)
+    message_id = save_user_message(conversation_id, request.messages[-1].content, input_format)
     append_record(conversation_id, "用户", request.messages[-1].content)
     # 只记录服务、模型和密钥来源说明，绝不记录密钥正文。
     search_note = "关闭"
     if use_search:
-        search_note = "智谱，使用聊天密钥"
+        search_note = "智谱，使用智谱标准 API 密钥"
     append_record(
         conversation_id,
         "API 使用说明",
@@ -236,15 +271,17 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
     # 最新用户消息在上方已经入库，这里读取时自然包含本次问题。
     thinking = request.thinking and config.provider == "deepseek"
     history = get_recent_messages(conversation_id, include_reasoning=thinking)
+    previous_attempt = get_previous_attempt(conversation_id, message_id)
     allowed_files = {str(file["id"]): file for file in list_attachments(conversation_id)}
     attached = [allowed_files[str(file_id)] for file_id in request.attachment_ids
                 if str(file_id) in allowed_files]
     if len(attached) != len(request.attachment_ids):
-        mark_user_message_failed(message_id)
+        mark_user_message_failed(message_id, "附件不属于当前聊天")
         raise HTTPException(422, "附件不属于当前聊天，请重新选择")
     # 暂存当前轮文字，取消时只写入 Markdown，不作为完整回答入库。
     partial_reply = []
     reasoning_parts = []
+    completed_steps = []
 
     # 统一处理生成事件，并在安全检查点响应停止信号。
     def emit(event):
@@ -258,6 +295,12 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
             partial_reply.append(event["text"])
         elif event_type == "reasoning_delta":
             reasoning_parts.append(event["text"])
+        elif event_type == "tool_end":
+            # 工具完成后立即留存结果；中途停止也能说明哪些步骤已实际执行。
+            completed_steps.append({
+                "name": event["name"], "arguments": event.get("arguments", "{}"),
+                "result": event.get("result"), "duration_ms": event.get("duration_ms"),
+            })
         # checkpoint 仅供后端检查，不发送到网页。
         if event_type != "checkpoint" and on_event:
             on_event(event)
@@ -273,9 +316,15 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
                 search_api_key=search_key(config) if use_search else "",
                 persona=persona,
                 assistant_name=assistant_name,
+                input_format=input_format,
+                output_format=output_format,
                 thinking=thinking,
                 image_api_key=config.zhipu_key.get_secret_value(),
                 attachment_refs=attached,
+                project_context=request.project_context,
+                workspace_request=(lambda arguments: workspace_request(conversation_id, arguments))
+                if request.workspace_enabled and workspace_request else None,
+                previous_attempt=previous_attempt,
             )
         # 完整回答入库前，再检查一次是否收到停止请求。
         check_cancelled(stop_event)
@@ -291,11 +340,10 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
                 )
             append_record(conversation_id, "状态", "用户停止生成")
             # 保存停止提示，刷新后仍显示；不保存为完整生成结果。
-            save_assistant_message(conversation_id, "对话内容被主动停止", [])
+            save_assistant_message(conversation_id, "对话内容被主动停止", completed_steps)
             append_record(conversation_id, "助手", "对话内容被主动停止")
-            raise TaskCancelled("用户停止生成") from error
+            raise TaskCancelled("用户停止生成", completed_steps) from error
         # 将具体出错位置打印到后端终端，便于定位。
-        mark_user_message_failed(message_id)
         traceback.print_exc()
 
         # Markdown 记录异常类型，网页继续显示简洁提示。
@@ -306,19 +354,31 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
         )
         # 供应商超时、限流等已知错误给出可操作提示；未知内部错误仍不暴露细节。
         detail = describe_chat_error(error, config)
+        mark_user_message_failed(message_id, detail or "Agent 执行失败")
         raise HTTPException(
             status_code=429 if getattr(error, "status_code", None) == 429 else 502,
             detail=detail or "Agent 执行失败，请查看后端终端",
         ) from error
+    # JSON 模式保证最终存储和界面展示的是可解析对象；模型偶尔偏离格式时保留原文于 answer。
+    if output_format == "json":
+        try:
+            parsed = json.loads(reply)
+            reply = json.dumps(parsed if isinstance(parsed, dict) else {"answer": parsed}, ensure_ascii=False)
+        except (TypeError, ValueError):
+            reply = json.dumps({"answer": reply}, ensure_ascii=False)
     # Agent 已成功返回，再保存完整回答和工具步骤。
     reasoning = "".join(reasoning_parts)
     tool_failed = any(isinstance(step.get("result"), dict)
                       and step["result"].get("error") for step in tool_steps)
     if tool_failed:
-        mark_user_message_failed(message_id)
+        failure = next(step for step in tool_steps if isinstance(step.get("result"), dict)
+                       and step["result"].get("error"))
+        mark_user_message_failed(message_id,
+                                 f"工具 {failure['name']} 失败：{failure['result']['error']}")
     save_assistant_message(conversation_id, reply, tool_steps,
                            reasoning=reasoning, provider=config.provider,
-                           model=model_name(config), failed=tool_failed)
+                           model=model_name(config), failed=tool_failed,
+                           output_format=output_format)
     if reasoning:
         append_record(conversation_id, "思考过程", reasoning)
     append_record(conversation_id, "助手", reply)
@@ -330,6 +390,7 @@ def process_chat(request: ChatRequest, on_event=None, stop_event=None, settings=
         "reasoning": reasoning,
         "provider": config.provider,
         "model": model_name(config),
+        "output_format": output_format,
     }
 
 # 普通聊天接口：等待任务完成后，一次返回完整结果。
@@ -349,6 +410,7 @@ def download_report(conversation_id: UUID, file_id: UUID):
         (".docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", "document.docx"),
         (".xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "spreadsheet.xlsx"),
         (".pdf", "application/pdf", "document.pdf"),
+        (".zip", "application/zip", "project.zip"),
         *((f".{ext}", "text/plain; charset=utf-8", f"file.{ext}") for ext in
           ("txt", "csv", "json", "py", "js", "ts", "vue", "html", "css", "xml", "yaml", "yml", "sql")),
     ):
@@ -357,6 +419,24 @@ def download_report(conversation_id: UUID, file_id: UUID):
             return FileResponse(path, media_type=media, filename=filename,
                                 content_disposition_type="inline" if suffix in {".png", ".jpg"} else "attachment")
     raise HTTPException(status_code=404, detail="成果文件不存在")
+
+
+# 桌面版按此清单展示待写入的每个文件，用户确认后才会创建项目目录。
+@app.get("/chat/projects/{conversation_id}/{file_id}", tags=["AI操作"])
+def project_manifest(conversation_id: UUID, file_id: UUID):
+    path = RECORDS / str(conversation_id) / "artifacts" / f"{file_id}.json"
+    zip_path = path.with_suffix(".zip")
+    if not path.is_file() or not zip_path.is_file():
+        raise HTTPException(status_code=404, detail="项目不存在")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@app.get("/chat/project-changes/{conversation_id}/{file_id}", tags=["AI操作"])
+def project_change_manifest(conversation_id: UUID, file_id: UUID):
+    path = RECORDS / str(conversation_id) / "artifacts" / f"{file_id}.patch.json"
+    if not path.is_file():
+        raise HTTPException(status_code=404, detail="项目改动不存在")
+    return json.loads(path.read_text(encoding="utf-8"))
 
 if __name__ == "__main__":
     # 开发时监视项目文件，保存后自动重载，避免继续运行旧版工具代码。
@@ -543,11 +623,15 @@ async def upload_file(
 def stream_chat(request: ChatRequest):
     config = load_settings()
     require_chat(config)
-    if config.provider == "zhipu" and request.web_search and config.search_enabled and not search_key(config):
+    if request.web_search and config.search_enabled and not search_key(config):
         raise HTTPException(422, "请在 API 设置中填写智谱密钥，或关闭联网搜索。")
     events = Queue()
     task_id = str(uuid4())
     stop_event = Event()
+
+    def request_workspace(conversation_id, arguments):
+        return workspace_bridge.request(task_id, conversation_id,
+            arguments["operation"], arguments, events.put, stop_event)
 
     # 后台执行聊天，分别报告完成、主动取消和运行错误。
     def worker():
@@ -557,10 +641,12 @@ def stream_chat(request: ChatRequest):
                 on_event=events.put,
                 stop_event=stop_event,
                 settings=config,
+                workspace_request=request_workspace,
             )
             events.put({"type": "done", "data": result})
-        except TaskCancelled:
-            events.put({"type": "cancelled", "task_id": task_id})
+        except TaskCancelled as error:
+            events.put({"type": "cancelled", "task_id": task_id,
+                        "tool_steps": error.tool_steps})
         except HTTPException as error:
             events.put({"type": "error", "message": str(error.detail)})
         except Exception:
@@ -599,6 +685,25 @@ def stream_chat(request: ChatRequest):
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )
+
+
+class WorkspaceResult(BaseModel):
+    result: dict
+
+    @field_validator("result")
+    @classmethod
+    def limit_result(cls, value):
+        if len(json.dumps(value, ensure_ascii=False).encode("utf-8")) > 120_000:
+            raise ValueError("文件操作结果过大")
+        return value
+
+
+# 桌面端完成一次明确的文件操作后，把结果交回正在等待的模型工具调用。
+@app.post("/chat/tasks/{task_id}/workspace/{request_id}", tags=["AI操作"])
+def resolve_workspace_request(task_id: UUID, request_id: UUID, body: WorkspaceResult):
+    if not workspace_bridge.resolve(str(task_id), str(request_id), body.result):
+        raise HTTPException(404, "文件操作请求已结束或不存在")
+    return {"accepted": True}
 
 # 只公开前端构建目录，不公开项目源码、密钥或聊天记录。
 frontend_dist = RESOURCE_ROOT / "fronted" / "dist"

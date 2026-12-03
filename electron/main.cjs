@@ -1,23 +1,37 @@
 
 const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron')
-const { join, basename, resolve, extname } = require('node:path')
+const { join, basename, resolve, extname, dirname, relative } = require('node:path')
 const { writeFile, copyFile, readFile, realpath, stat, mkdir, access } = require('node:fs/promises')
 const { constants } = require('node:fs')
+const { randomUUID } = require('node:crypto')
 const { createPolicy } = require('./security.cjs')
 const { createBackend } = require('./backend.cjs')
-const { validArtifactPath, validFilename } = require('./local-files.cjs')
+const { validArtifactPath, validProjectPath, validChangePath, validFilename } = require('./local-files.cjs')
 const { insideWorkspace } = require('./workspace-paths.cjs')
+const { validProjectManifest, projectFilePath } = require('./project-files.cjs')
+const { listProjectPaths, snapshotProject, previewChanges, applyChanges,
+  listCheckpoints, restoreCheckpoint } = require('./project-workflow.cjs')
+const { runProjectChecks } = require('./project-checks.cjs')
+const { checkedPath, executeWorkspaceAction } = require('./workspace-ops.cjs')
+const { prepareProjectRun, createProjectRunner } = require('./project-runner.cjs')
+const { createTerminalRunner } = require('./terminal-runner.cjs')
 
 let backend = null
 let quitting = false
+let projectRunner = null
+let terminalRunner = null
 
 // 正常退出时清理本窗口自行启动的后端；外接开发服务不归它管理。
 app.on('before-quit', () => {
   quitting = true
+  projectRunner?.stopAll()
+  terminalRunner?.stopAll()
   backend?.stop()
 })
 
 app.whenReady().then(async () => {
+  projectRunner = createProjectRunner()
+  terminalRunner = createTerminalRunner()
   // 保留 dev.py 的外接开发模式；没有开发地址时自动启动 exe。
   let address = app.isPackaged ? null : process.env.AGENT_FRONTEND_URL
   if (!address) {
@@ -40,7 +54,7 @@ app.whenReady().then(async () => {
   }
 
   const win = new BrowserWindow({
-    title: 'Agent 工作台', width: 1200, height: 800,
+    title: 'Agent 工作台 v0.1.4', width: 1200, height: 800,
     webPreferences: {
       nodeIntegration: false, contextIsolation: true, sandbox: true,
       preload: join(__dirname, 'preload.cjs'),
@@ -57,6 +71,23 @@ app.whenReady().then(async () => {
   }
 
   const workspaceConfig = join(app.getPath('userData'), 'workspace.json')
+  const projectConfig = join(app.getPath('userData'), 'projects.json')
+  const themeConfig = join(app.getPath('userData'), 'theme.json')
+  const pickedFiles = new Map()
+  async function readTheme() {
+    try {
+      const saved = JSON.parse(await readFile(themeConfig, 'utf8'))
+      return {
+        color: /^#[0-9a-f]{6}$/i.test(saved.color) ? saved.color : '',
+        opacity: Number.isFinite(saved.opacity) ? Math.max(0, Math.min(1, saved.opacity)) : 0.35,
+        imageType: ['png', 'jpg', 'webp'].includes(saved.imageType) ? saved.imageType : '',
+      }
+    } catch { return { color: '', opacity: 0.35, imageType: '' } }
+  }
+  async function writeTheme(value) {
+    await mkdir(app.getPath('userData'), { recursive: true })
+    await writeFile(themeConfig, JSON.stringify(value), 'utf8')
+  }
   async function workspaceRoot() {
     try {
       const saved = JSON.parse(await readFile(workspaceConfig, 'utf8'))
@@ -89,9 +120,97 @@ app.whenReady().then(async () => {
     return Buffer.concat(chunks)
   }
 
+  function checkedChatId(value) {
+    if (typeof value !== 'string' || !/^[0-9a-f-]{36}$/i.test(value)) {
+      throw new Error('当前聊天编号无效')
+    }
+    return value
+  }
+  async function projectFolder(chatId) {
+    const root = await workspaceRoot()
+    if (!root) throw new Error('请先设置工作文件夹')
+    let selected
+    try { selected = JSON.parse(await readFile(projectConfig, 'utf8'))[checkedChatId(chatId)] }
+    catch { return null }
+    if (!selected || selected.root !== root || typeof selected.relative !== 'string') return null
+    const folder = await realpath(join(root, selected.relative)).catch(() => null)
+    if (!folder || !insideWorkspace(root, folder) || !(await stat(folder)).isDirectory()) return null
+    return folder
+  }
+  async function rememberProject(chatId, root, folder) {
+    checkedChatId(chatId)
+    let selections = {}
+    try { selections = JSON.parse(await readFile(projectConfig, 'utf8')) }
+    catch { /* 第一次使用时还没有配置 */ }
+    selections[chatId] = { root, relative: relative(root, folder) }
+    await mkdir(app.getPath('userData'), { recursive: true })
+    await writeFile(projectConfig, JSON.stringify(selections), 'utf8')
+  }
+  async function loadProjectChanges(relativeUrl) {
+    if (!validChangePath(relativeUrl)) throw new Error('项目改动地址无效')
+    const response = await fetch(target.origin + relativeUrl, { redirect: 'error' })
+    if (!response.ok) throw new Error(`读取改动失败：HTTP ${response.status}`)
+    const raw = await response.text()
+    if (Buffer.byteLength(raw) > 500000) throw new Error('改动清单过大')
+    return JSON.parse(raw)
+  }
+
   ipcMain.handle('get-workspace', async event => {
     requireCurrentWindow(event)
     return { folder: await workspaceRoot() }
+  })
+  // 主题配置与图片存于安装版的用户数据目录，端口变化或重开窗口不会丢失。
+  ipcMain.handle('get-theme', async event => {
+    requireCurrentWindow(event)
+    const theme = await readTheme()
+    let image = ''
+    if (theme.imageType) {
+      try {
+        const bytes = await readFile(join(app.getPath('userData'), `theme-background.${theme.imageType}`))
+        const mime = theme.imageType === 'jpg' ? 'jpeg' : theme.imageType
+        image = `data:image/${mime};base64,${bytes.toString('base64')}`
+      } catch { /* 图片被手动删除时仍可使用颜色 */ }
+    }
+    return { ...theme, image }
+  })
+  ipcMain.handle('save-theme', async (event, color, opacity) => {
+    requireCurrentWindow(event)
+    if (color !== '' && (typeof color !== 'string' || !/^#[0-9a-f]{6}$/i.test(color))) {
+      throw new Error('背景颜色无效')
+    }
+    if (typeof opacity !== 'number' || !Number.isFinite(opacity) || opacity < 0 || opacity > 1) {
+      throw new Error('图片透明度无效')
+    }
+    const theme = { ...await readTheme(), color, opacity }
+    await writeTheme(theme)
+    return theme
+  })
+  ipcMain.handle('choose-theme-image', async event => {
+    requireCurrentWindow(event)
+    const picked = await dialog.showOpenDialog(win, {
+      title: '选择背景照片', properties: ['openFile'],
+      filters: [{ name: '图片', extensions: ['png', 'jpg', 'jpeg', 'webp'] }],
+    })
+    if (picked.canceled || !picked.filePaths.length) return { canceled: true }
+    const source = picked.filePaths[0]
+    const size = await stat(source)
+    if (!size.isFile() || size.size > 10_000_000) throw new Error('请选择不超过 10 MB 的图片')
+    const suffix = extname(source).toLowerCase()
+    if (!['.png', '.jpg', '.jpeg', '.webp'].includes(suffix)) throw new Error('图片格式无效')
+    const imageType = suffix === '.jpeg' ? 'jpg' : suffix.slice(1)
+    await mkdir(app.getPath('userData'), { recursive: true })
+    const bytes = await readFile(source)
+    await writeFile(join(app.getPath('userData'), `theme-background.${imageType}`), bytes)
+    const theme = { ...await readTheme(), imageType }
+    await writeTheme(theme)
+    const mime = imageType === 'jpg' ? 'jpeg' : imageType
+    return { canceled: false, image: `data:image/${mime};base64,${bytes.toString('base64')}` }
+  })
+  ipcMain.handle('clear-theme-image', async event => {
+    requireCurrentWindow(event)
+    const theme = { ...await readTheme(), imageType: '' }
+    await writeTheme(theme)
+    return theme
   })
   ipcMain.handle('choose-workspace', async event => {
     requireCurrentWindow(event)
@@ -105,6 +224,261 @@ app.whenReady().then(async () => {
     await mkdir(app.getPath('userData'), { recursive: true })
     await writeFile(workspaceConfig, JSON.stringify({ folder }), 'utf8')
     return { canceled: false, folder }
+  })
+
+  // 安装版后端将输出写在当前 Windows 用户的本机数据目录。
+  ipcMain.handle('open-backend-logs', async event => {
+    requireCurrentWindow(event)
+    const local = process.env.LOCALAPPDATA || join(app.getPath('home'), 'AppData', 'Local')
+    const folder = join(local, 'AgentWorkspace', 'logs')
+    await mkdir(folder, { recursive: true })
+    const error = await shell.openPath(folder)
+    if (error) throw new Error('无法打开后台日志文件夹')
+    return { folder }
+  })
+
+  // 模型只能提出相对路径；主进程验证路径，显示实际目标，再逐次执行用户批准的操作。
+  ipcMain.handle('workspace-action', async (event, conversationId, args, provider, taskId) => {
+    requireCurrentWindow(event)
+    checkedChatId(conversationId)
+    // 当前聊天选中项目后，所有模型文件操作都以该项目为根，不能碰同一工作文件夹里的其他项目。
+    const root = await projectFolder(conversationId)
+    if (!root) throw new Error('请先为当前聊天选择项目文件夹')
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('文件操作参数无效')
+    const operation = args.operation
+    if (!['list', 'search', 'read', 'write', 'mkdir', 'move', 'copy', 'delete', 'save_artifact', 'run', 'terminal'].includes(operation)) {
+      throw new Error('不支持的文件操作')
+    }
+    const purpose = checkedPurpose(args.purpose)
+    const path = await checkedPath(root, args.path, ['list', 'search', 'run', 'terminal'].includes(operation))
+    const destination = ['move', 'copy'].includes(operation)
+      ? await checkedPath(root, args.destination) : null
+    if (operation === 'terminal') {
+      checkedChatId(taskId)
+      if (typeof args.command !== 'string' || !args.command.trim()
+          || args.command.length > 2000 || args.command.includes('\0')
+          || !Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1
+          || args.timeout_seconds > 180) throw new Error('终端命令或超时无效')
+      const approval = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['拒绝', '运行这条命令'], defaultId: 0, cancelId: 0,
+        message: '允许 Agent 运行这条 PowerShell 命令？',
+        detail: `工作目录：${path}\n用途：${purpose}\n完整命令：\n${args.command}\n` +
+          '命令会以当前 Windows 用户权限执行，可能访问工作文件夹以外的文件和网络。输出会交回模型并记入聊天。',
+      })
+      if (approval.response !== 1) return { error: '用户拒绝运行终端命令' }
+      return terminalRunner.execute(root, args, taskId)
+    }
+    if (operation === 'run') {
+      // 准备命令前会读取项目配置；先单独确认这一读取动作。
+      if (['install', 'start', 'test'].includes(args.run_action)) {
+        const fileToRead = args.runtime === 'node' ? 'package.json（安装时还会检查 package-lock.json）'
+          : args.run_action === 'start' ? args.entry : null
+        if (fileToRead) {
+          const readApproval = await dialog.showMessageBox(win, {
+            type: 'question', buttons: ['拒绝', '允许读取'], defaultId: 0, cancelId: 0,
+            message: `允许读取项目配置“${fileToRead}”以准备运行？`,
+            detail: `项目：${path}\n用途：${purpose}\n读取后还会单独确认实际命令。`,
+          })
+          if (readApproval.response !== 1) return { error: '用户拒绝读取项目配置' }
+        }
+      }
+      const plan = await prepareProjectRun(root, args)
+      const runApproval = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['拒绝', '运行本次操作'], defaultId: 0, cancelId: 0,
+        message: `允许 Agent 对项目执行 ${args.run_action}？`,
+        detail: `项目：${path}\n用途：${purpose}\n命令：${plan.display || args.run_action}\n项目脚本：${plan.script || '无'}\n项目代码以当前 Windows 用户权限执行。`,
+      })
+      if (runApproval.response !== 1) return { error: '用户拒绝运行项目' }
+      return projectRunner.execute(root, args, plan)
+    }
+    if (operation === 'save_artifact' && (!validArtifactPath(args.artifact_url)
+        || !args.artifact_url.startsWith(`/chat/files/${conversationId}/`))) {
+      throw new Error('生成物地址无效')
+    }
+    const labels = { list: '列出目录', search: '搜索项目文件', read: '读取文件', write: '生成或修改文件',
+      mkdir: '创建文件夹', move: '移动文件或文件夹', copy: '复制文件或文件夹',
+      delete: '移到回收目录', save_artifact: '保存生成物' }
+    // 读取和列目录已在聊天框底部逐次批准；写入与执行仍要由主进程复核。
+    if (!['read', 'list', 'search'].includes(operation)) {
+      const approval = await dialog.showMessageBox(win, {
+        type: 'question', buttons: ['拒绝', '允许本次操作'], defaultId: 0, cancelId: 0,
+        message: `允许 Agent ${labels[operation]}？`,
+        detail: `位置：${path}${destination ? `\n目标：${destination}` : ''}\n用途：${purpose}\n接收方：${String(provider || '当前聊天模型').slice(0, 60)}${operation === 'write' ? `\n新内容：\n${String(args.content || '').slice(0, 3000)}` : ''}`,
+      })
+      if (approval.response !== 1) return { error: '用户拒绝本次文件操作' }
+    }
+    // PDF、Office 文档和图片沿用现有解析流程，返回附件编号供模型按需分段读取。
+    if (operation === 'read' && ['.pdf', '.docx', '.xlsx', '.pptx', '.png', '.jpg', '.jpeg']
+      .includes(extname(path).toLowerCase())) {
+      const approvedPath = await checkedPath(root, args.path)
+      const file = await stat(approvedPath)
+      if (!file.isFile() || file.size > 10 * 1024 * 1024) throw new Error('文档需为不超过 10 MB 的普通文件')
+      const form = new FormData()
+      form.append('file', new Blob([await readFile(approvedPath)]), basename(approvedPath))
+      const response = await fetch(`${target.origin}/chat/upload/${conversationId}`, {
+        method: 'POST', body: form, redirect: 'error',
+      })
+      const result = await response.json().catch(() => ({}))
+      if (!response.ok) throw new Error(`文档解析失败：${result.detail || response.status}`)
+      return { path: args.path, ...result,
+        note: '文档文字请继续调用 read_attachment。图片只提取了文字，视觉内容需要用户单独点击识图。' }
+    }
+    return executeWorkspaceAction(root, args, async relativeUrl => {
+      if (!validArtifactPath(relativeUrl)) throw new Error('生成物地址无效')
+      return artifactBytes(relativeUrl)
+    })
+  })
+
+  ipcMain.handle('cancel-workspace-task', (event, taskId) => {
+    requireCurrentWindow(event)
+    return terminalRunner.cancel(checkedChatId(taskId))
+  })
+
+  // 每段聊天绑定一个现有项目，路径只保存在桌面端的用户配置里。
+  ipcMain.handle('choose-project', async (event, chatId) => {
+    requireCurrentWindow(event)
+    checkedChatId(chatId)
+    const root = await workspaceRoot()
+    if (!root) throw new Error('请先设置工作文件夹')
+    const choice = await dialog.showOpenDialog(win, {
+      title: '选择工作文件夹里的现有项目', defaultPath: root,
+      properties: ['openDirectory'],
+    })
+    if (choice.canceled || !choice.filePaths.length) return { canceled: true }
+    const folder = await realpath(choice.filePaths[0])
+    if (!insideWorkspace(root, folder) || !(await stat(folder)).isDirectory()) {
+      throw new Error('项目必须位于工作文件夹内')
+    }
+    await rememberProject(chatId, root, folder)
+    return { canceled: false, path: folder, name: basename(folder) }
+  })
+  ipcMain.handle('get-project', async (event, chatId) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    return folder ? { path: folder, name: basename(folder) } : null
+  })
+  // 解除当前聊天的项目绑定，不删除项目文件，也不影响其他聊天的选择。
+  ipcMain.handle('clear-project', async (event, chatId) => {
+    requireCurrentWindow(event)
+    checkedChatId(chatId)
+    let selections = {}
+    try { selections = JSON.parse(await readFile(projectConfig, 'utf8')) }
+    catch { return { cleared: true } }
+    delete selections[chatId]
+    await writeFile(projectConfig, JSON.stringify(selections), 'utf8')
+    return { cleared: true }
+  })
+  ipcMain.handle('read-project', async (event, chatId, purpose, provider) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    if (!folder) throw new Error('请先在当前聊天选择项目')
+    // 本轮读取许可已在聊天框底部确认；桌面端再次限制项目位置与快照体积。
+    checkedPurpose(purpose)
+    return { canceled: false, ...await snapshotProject(folder, { focus: purpose }) }
+  })
+  ipcMain.handle('preview-project-changes', async (event, chatId, relativeUrl) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    if (!folder) throw new Error('当前聊天没有选定项目')
+    const manifest = await loadProjectChanges(relativeUrl)
+    return { project: basename(folder), files: await previewChanges(folder, manifest) }
+  })
+  ipcMain.handle('apply-project-changes', async (event, chatId, relativeUrl, purpose) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    if (!folder) throw new Error('当前聊天没有选定项目')
+    const manifest = await loadProjectChanges(relativeUrl)
+    const preview = await previewChanges(folder, manifest)
+    const approval = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['取消', '应用改动'], defaultId: 0, cancelId: 0,
+      message: `确认修改“${basename(folder)}”？`,
+      detail: `目标：${folder}\n用途：${checkedPurpose(purpose)}\n文件：\n${preview.map(file => file.path).join('\n')}\n应用前会保存检查点。`,
+    })
+    if (approval.response !== 1) return { canceled: true }
+    return { canceled: false, ...await applyChanges(folder, manifest, app.getPath('userData'), chatId) }
+  })
+  ipcMain.handle('list-project-checkpoints', async (event, chatId) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    return folder ? listCheckpoints(app.getPath('userData'), chatId, folder) : []
+  })
+  ipcMain.handle('restore-project-checkpoint', async (event, chatId, checkpointId) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    if (!folder) throw new Error('当前聊天没有选定项目')
+    const items = await listCheckpoints(app.getPath('userData'), chatId, folder)
+    const selected = items.find(item => item.id === checkpointId)
+    if (!selected) throw new Error('检查点不存在')
+    const approval = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['取消', '恢复'], defaultId: 0, cancelId: 0,
+      message: `恢复 ${selected.created_at} 的项目检查点？`,
+      detail: `项目：${folder}\n涉及文件：\n${selected.files.join('\n')}\n如果文件后来被手动修改，恢复会被拒绝。`,
+    })
+    if (approval.response !== 1) return { canceled: true }
+    return { canceled: false, ...await restoreCheckpoint(app.getPath('userData'), chatId,
+      folder, checkpointId) }
+  })
+  ipcMain.handle('run-project-checks', async (event, chatId) => {
+    requireCurrentWindow(event)
+    const folder = await projectFolder(checkedChatId(chatId))
+    if (!folder) throw new Error('当前聊天没有选定项目')
+    const names = await listProjectPaths(folder)
+    const approval = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['取消', '在 Docker 中检查'], defaultId: 0, cancelId: 0,
+      message: `允许读取并在隔离容器中检查“${basename(folder)}”？`,
+      detail: `源目录：${folder}\n文件清单：\n${names.join('\n')}\n容器禁用网络，限时 90 秒。`,
+    })
+    if (approval.response !== 1) return { canceled: true }
+    const snapshot = await snapshotProject(folder, { maxFiles: 200, maxBytes: 2_000_000 })
+    if (snapshot.omitted.length) throw new Error('项目部分源文件超过检查上限，请缩小项目后重试')
+    return { canceled: false, ...await runProjectChecks(snapshot) }
+  })
+
+  // 手动选择本机文件并返回名称；底部确认后才读取内容和上传。
+  ipcMain.handle('pick-workspace-file', async (event, conversationId) => {
+    requireCurrentWindow(event)
+    checkedChatId(conversationId)
+    const root = await workspaceRoot()
+    const choice = await dialog.showOpenDialog(win, {
+      title: '选择要读取的本机文件', defaultPath: root || app.getPath('documents'), properties: ['openFile'],
+    })
+    if (choice.canceled || !choice.filePaths.length) return { canceled: true }
+    const filePath = await realpath(choice.filePaths[0])
+    const info = await stat(filePath)
+    if (!info.isFile() || info.size > 10 * 1024 * 1024) throw new Error('只能读取不超过 10 MB 的普通文件')
+    for (const [oldToken, item] of pickedFiles) {
+      if (Date.now() - item.created > 300000) pickedFiles.delete(oldToken)
+    }
+    const token = randomUUID()
+    pickedFiles.set(token, { conversationId, root, filePath, created: Date.now() })
+    return { canceled: false, token, filename: basename(filePath), path: filePath }
+  })
+
+  ipcMain.handle('read-picked-workspace-file', async (event, conversationId, token, purpose) => {
+    requireCurrentWindow(event)
+    checkedChatId(conversationId)
+    checkedPurpose(purpose)
+    const selected = pickedFiles.get(token)
+    pickedFiles.delete(token)
+    if (!selected || selected.conversationId !== conversationId || Date.now() - selected.created > 300000) {
+      throw new Error('文件选择已过期，请重新选择')
+    }
+    const root = await workspaceRoot()
+    if (root !== selected.root) throw new Error('工作文件夹已改变，请重新选择')
+    const filePath = await realpath(selected.filePath)
+    if (filePath !== selected.filePath) {
+      throw new Error('文件位置已变化，请重新选择')
+    }
+    const info = await stat(filePath)
+    if (!info.isFile() || info.size > 10 * 1024 * 1024) throw new Error('文件已变化或过大')
+    const form = new FormData()
+    form.append('file', new Blob([await readFile(filePath)]), basename(filePath))
+    const response = await fetch(`${target.origin}/chat/upload/${conversationId}`, {
+      method: 'POST', body: form, redirect: 'error',
+    })
+    const result = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(`文件解析失败：${result.detail || response.status}`)
+    return { canceled: false, ...result }
   })
 
   // 只从用户指定的工作目录选择文件；每次读取前显示名称、用途和接收方。
@@ -167,6 +541,42 @@ app.whenReady().then(async () => {
     if (approval.response !== 1) return { canceled: true }
     await writeFile(destination, await artifactBytes(relativeUrl), { flag: 'wx' })
     return { canceled: false, path: destination }
+  })
+
+  // 多文件项目先展示完整清单；确认后只在工作文件夹中新建目录，不覆盖旧项目。
+  ipcMain.handle('save-project-to-workspace', async (event, manifestUrl, purpose, chatId) => {
+    requireCurrentWindow(event)
+    const root = await workspaceRoot()
+    if (!root) throw new Error('请先设置工作文件夹')
+    if (!validProjectPath(manifestUrl)) throw new Error('项目清单地址无效')
+    const reason = checkedPurpose(purpose)
+    const response = await fetch(target.origin + manifestUrl, { redirect: 'error' })
+    if (!response.ok) throw new Error(`读取项目清单失败：HTTP ${response.status}`)
+    const raw = await response.text()
+    if (Buffer.byteLength(raw, 'utf8') > 3_000_000) throw new Error('项目清单过大')
+    let manifest
+    try { manifest = JSON.parse(raw) } catch { throw new Error('项目清单格式错误') }
+    if (!validProjectManifest(manifest)) throw new Error('项目文件清单无效')
+    let folder = join(root, manifest.project_name)
+    for (let number = 2; number < 100; number++) {
+      try { await access(folder); folder = join(root, `${manifest.project_name} (${number})`) }
+      catch { break }
+    }
+    if (!insideWorkspace(root, folder)) throw new Error('项目目录越界')
+    const approval = await dialog.showMessageBox(win, {
+      type: 'question', buttons: ['取消', '创建项目'], defaultId: 0, cancelId: 0,
+      message: `在工作文件夹创建“${basename(folder)}”？`,
+      detail: `目标：${folder}\n用途：${reason}\n文件（${manifest.files.length} 个）：\n${manifest.files.map(file => file.path).join('\n')}\n\n只创建新目录，不运行项目代码。`,
+    })
+    if (approval.response !== 1) return { canceled: true }
+    await mkdir(folder)
+    for (const file of manifest.files) {
+      const path = projectFilePath(root, basename(folder), file.path)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, file.content, { encoding: 'utf8', flag: 'wx' })
+    }
+    if (chatId) await rememberProject(chatId, root, folder)
+    return { canceled: false, path: folder, fileCount: manifest.files.length }
   })
 
   // 成果始终从本机聊天接口读取；目标文件由系统“另存为”窗口选定。

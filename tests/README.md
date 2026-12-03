@@ -35,14 +35,15 @@ GitHub 工作流配置另放在规定的 .github/workflows 目录。
 | 文件 | 检查内容 |
 | --- | --- |
 | support.py | 临时数据库、文件隔离、禁止真实网络和密钥加载 |
-| test_database_records.py | 标题、历史消息、顺序、并发写入、Markdown 留档 |
+| test_database_records.py | 标题、历史消息、失败状态、顺序、并发写入、Markdown 留档 |
+| test_backend_logging.py | 后台日志的密钥遮盖和写入 |
 | test_files_reports.py | 附件分段读取、跨会话隔离、报告保存 |
 | test_model_stream.py | 模型分包、工具参数拼接、中断、资源释放 |
 | test_document_parsing.py | TXT、Markdown、DOCX、PDF、图片分派和 OCR 调用参数 |
 | test_search_service.py | 搜索请求、状态码、超时、结果格式和异常响应 |
 | test_agent_runtime.py | 工具参数、循环上限、执行记录和耗时 |
 | test_api.py | 聊天、列表、详情、改名、删除、上传、下载 |
-| test_cancellation.py | 任务注册、取消事件、固定回复、清理和继续聊天 |
+| test_cancellation.py | 任务注册、取消事件、已完成步骤保存、失败原因和继续聊天 |
 | test_chat_stream.mjs | 11 项前端分包、中文解码、错误传播和释放检查 |
 | test_frontend_stream.py | 从 Python 测试入口运行上述 Node 检查 |
 | browser_checks.cjs | 真实 Vue 页面配合模拟接口的交互与响应式布局检查 |

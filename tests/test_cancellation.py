@@ -45,6 +45,39 @@ class TestCancellation(AppCase):
         self.assertIn("未完成内容", text)
         self.assertNotIn("checkpoint", [e["type"] for e in events])
 
+    def test_completed_tool_is_kept_when_stopped_and_described_on_resume(self):
+        signal = Event()
+        def generate(*args, on_event, **kwargs):
+            on_event({"type": "tool_end", "name": "workspace_action",
+                      "arguments": '{"operation":"write","path":"demo.py"}',
+                      "result": {"action": "created"}, "duration_ms": 2})
+            signal.set()
+            on_event({"type": "checkpoint"})
+        self.agent.side_effect = generate
+        with self.assertRaises(self.main.TaskCancelled):
+            self.main.process_chat(self.main.ChatRequest(**self.request("生成代码")),
+                                   stop_event=signal)
+        saved = database.get_conversation(self.chat_id)["messages"][-1]
+        self.assertEqual(saved["tool_steps"][0]["result"], {"action": "created"})
+        self.agent.side_effect = None
+        self.agent.return_value = ("继续完成", [])
+        response = self.api.post("/chat", json=self.request("继续上次任务"))
+        self.assertEqual(response.status_code, 200)
+        previous = self.agent.call_args.kwargs["previous_attempt"]
+        self.assertEqual(previous["status"], "stopped")
+        self.assertEqual(previous["tool_steps"][0]["result"]["action"], "created")
+
+    def test_failed_attempt_reason_reaches_next_model_without_failed_dialog(self):
+        self.agent.side_effect = RuntimeError("internal-service-failure")
+        self.assertEqual(self.api.post("/chat", json=self.request("失败任务")).status_code, 502)
+        self.agent.side_effect = None
+        self.agent.return_value = ("成功", [])
+        self.assertEqual(self.api.post("/chat", json=self.request("继续处理")).status_code, 200)
+        previous = self.agent.call_args.kwargs["previous_attempt"]
+        self.assertEqual(previous["status"], "failed")
+        self.assertEqual(previous["request"], "失败任务")
+        self.assertEqual([item["content"] for item in self.agent.call_args.args[1]], ["继续处理"])
+
     def test_cancel_after_result_before_persistence(self):
         signal = Event()
         def generate(*args, **kwargs):

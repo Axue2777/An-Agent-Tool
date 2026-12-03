@@ -105,6 +105,12 @@ async function handle(req, res) {
       chat.assistant_name = update.assistant_name
       return json(res, { id: chat.id, persona: chat.persona, assistant_name: chat.assistant_name })
     }
+    if (parts[3] === 'formats' && req.method === 'PATCH') {
+      const update = JSON.parse((await readBody(req)).toString())
+      chat.input_format = update.input_format
+      chat.output_format = update.output_format
+      return json(res, { id: chat.id, ...update })
+    }
     if (parts[3] === 'analyze-image' && req.method === 'POST') {
       const payload = JSON.parse((await readBody(req)).toString())
       requests.push({ vision: payload })
@@ -147,6 +153,19 @@ async function handle(req, res) {
       pending = { res, chat }
       return
     }
+    if (mode === 'workspace' || mode === 'workspace_read_repeat') {
+      const repeat = mode === 'workspace_read_repeat'
+      event(res, { type: 'workspace_request',
+        task_id: '44444444-4444-4444-8444-444444444444',
+        request_id: '55555555-5555-4555-8555-555555555555',
+        conversation_id: chat.id, operation: repeat ? 'read' : 'write',
+        arguments: repeat
+          ? { operation: 'read', path: 'notes.md', purpose: '读取同一文件的下一段', offset: 0 }
+          : { operation: 'write', path: 'report.md', purpose: '生成报告',
+            content: '# 新报告', expected_sha256: null } })
+      pending = { res, chat, workspace: true, repeat, count: 0 }
+      return
+    }
     if (mode === 'tools' || mode === 'workspace') {
       event(res, { type: 'tool_start', name: 'save_report' })
       await new Promise(resolve => setTimeout(resolve, 500))
@@ -171,6 +190,27 @@ async function handle(req, res) {
     }
     return
   }
+  if (/^\/chat\/tasks\/[^/]+\/workspace\/[^/]+$/.test(url.pathname) && pending?.workspace) {
+    const result = JSON.parse((await readBody(req)).toString()).result
+    requests.push({ workspace_result: result })
+    json(res, { accepted: true })
+    if (pending.repeat && pending.count === 0) {
+      pending.count = 1
+      event(pending.res, { type: 'workspace_request',
+        task_id: '44444444-4444-4444-8444-444444444444',
+        request_id: '66666666-6666-4666-8666-666666666666',
+        conversation_id: pending.chat.id, operation: 'read',
+        arguments: { operation: 'read', path: 'notes.md', purpose: '继续读取同一文件', offset: 8000 } })
+      return
+    }
+    pending.chat.messages.push({ role: 'assistant', content: '报告已生成' })
+    event(pending.res, { type: 'done', data: { conversation_id: pending.chat.id,
+      reply: '报告已生成', tool_steps: [{ name: 'workspace_action',
+        result, arguments: JSON.stringify({ operation: 'write', path: 'report.md' }) }] } })
+    pending.res.end()
+    pending = null
+    return
+  }
   const name = url.pathname === '/' ? 'index.html' : decodeURIComponent(url.pathname.slice(1))
   const file = path.resolve(artifacts, 'frontend-dist', name)
   if (!file.startsWith(path.resolve(artifacts, 'frontend-dist') + path.sep)) return json(res, {}, 403)
@@ -190,16 +230,53 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
   if (desktop) await context.addInitScript(({ fileId }) => {
     window.__workspaceReads = []
     window.__workspaceSaves = []
+    window.__workspaceActions = []
+    window.__logsOpened = 0
+    window.__projectReads = []
+    window.__testProjects = {}
+    window.__testTheme = { color: '', opacity: 0.35, image: '' }
     window.agentDesktop = {
       getWorkspace: async () => ({ folder: 'D:\\WorkFiles' }),
+      getTheme: async () => window.__testTheme,
+      saveTheme: async (color, opacity) => { Object.assign(window.__testTheme, { color, opacity }) },
+      chooseThemeImage: async () => {
+        const image = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='
+        window.__testTheme.image = image
+        return { canceled: false, image }
+      },
+      clearThemeImage: async () => { window.__testTheme.image = '' },
       chooseWorkspace: async () => ({ canceled: false, folder: 'D:\\WorkFiles' }),
+      chooseProject: async chatId => { window.__testProjects[chatId] = {
+        path: 'D:\\WorkFiles\\demo', name: 'demo' }
+        return { canceled: false, ...window.__testProjects[chatId] } },
+      getProject: async chatId => window.__testProjects[chatId] || null,
+      clearProject: async chatId => { delete window.__testProjects[chatId]; return { cleared: true } },
+      listProjectCheckpoints: async () => [],
+      openBackendLogs: async () => { window.__logsOpened += 1 },
+      readProject: async (chatId, purpose, provider) => {
+        window.__projectReads.push({ chatId, purpose, provider })
+        return { canceled: false, project_name: 'demo', files: [],
+          omitted: [], omitted_count: 0, total_files: 0 }
+      },
       readWorkspaceFile: async (chatId, purpose, provider) => {
         window.__workspaceReads.push({ chatId, purpose, provider })
+        return { canceled: false, file_id: fileId, filename: '学习.md', kind: 'document' }
+      },
+      pickWorkspaceFile: async () => ({ canceled: false, token: 'picked-test',
+        filename: '学习.md', path: 'D:\\WorkFiles\\学习.md' }),
+      readPickedWorkspaceFile: async (chatId, token, purpose) => {
+        window.__workspaceReads.push({ chatId, token, purpose })
         return { canceled: false, file_id: fileId, filename: '学习.md', kind: 'document' }
       },
       saveToWorkspace: async (url, filename, purpose) => {
         window.__workspaceSaves.push({ url, filename, purpose })
         return { canceled: false, path: `D:\\WorkFiles\\${filename}` }
+      },
+      workspaceAction: async (chatId, args, provider) => {
+        window.__workspaceActions.push({ chatId, args, provider })
+        return args.operation === 'read'
+          ? { path: args.path, content: '内容', next_offset: null }
+          : { action: 'created', path: args.path }
       },
     }
   }, { fileId: B })
@@ -278,6 +355,38 @@ async function run() {
     assert.equal(chats.get(A).assistant_name, '小月')
     assert.equal(await page.getByRole('region', { name: '本聊天文件' }).getByText('暂无文件').count(), 1)
   }))
+  await check('输入输出格式按聊天保存并控制显示', () => fixture(origin, async page => {
+    await page.getByLabel('输入格式').selectOption('plain')
+    await page.getByLabel('回答格式').selectOption('json')
+    await page.locator('.composer-editor').fill('纯文本问题')
+    await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
+    assert.equal(chats.get(A).input_format, 'plain')
+    assert.equal(chats.get(A).output_format, 'json')
+    assert.equal(await page.locator('.plain-response').count() > 0, true)
+    await page.getByRole('button', { name: '报告草稿', exact: true }).click(); await done(page)
+    assert.equal(await page.getByLabel('回答格式').inputValue(), 'markdown')
+  }))
+  await check('项目选择仅属于当前聊天', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '当前聊天项目' }).click()
+    const panel = page.getByRole('dialog', { name: '当前聊天项目' })
+    await panel.getByRole('button', { name: '选择项目文件夹' }).click()
+    await panel.getByRole('button', { name: '完成' }).click()
+    await page.getByText('当前代码项目：D:\\WorkFiles\\demo').waitFor()
+    await page.getByRole('button', { name: '报告草稿', exact: true }).click(); await done(page)
+    assert.equal(await page.getByRole('button', { name: '当前聊天项目' }).innerText(), '项目：未选择')
+    await page.getByRole('button', { name: 'Vue 学习', exact: true }).click(); await done(page)
+    await page.getByText('当前代码项目：D:\\WorkFiles\\demo').waitFor()
+  }, undefined, 'zhipu', true))
+  await check('背景颜色和照片透明度可调', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '主题' }).click()
+    const panel = page.getByRole('dialog', { name: '主题设置' })
+    await panel.getByRole('checkbox').check()
+    await panel.getByRole('button', { name: '选择照片' }).click()
+    assert.match(await page.evaluate(() => document.documentElement.style.getPropertyValue('--theme-photo')), /data:image\/png/)
+    await panel.getByRole('slider').fill('0.7')
+    await panel.getByRole('button', { name: '保存主题' }).click()
+    assert.equal(await page.evaluate(() => document.documentElement.style.getPropertyValue('--theme-photo-opacity')), '0.7')
+  }, undefined, 'zhipu', true))
   await check('DeepSeek 思考开关随本轮请求发送', () => fixture(origin, async page => {
     await page.getByLabel('深度思考').check()
     await page.locator('.composer-editor').fill('思考一下')
@@ -369,17 +478,20 @@ async function run() {
     assert.equal(requests[0].messages.length, 1)
     await page.getByText('测试回答：', { exact: false }).last().waitFor()
   }))
-  await check('DeepSeek 模式不会发送联网搜索请求', async () => {
+  await check('DeepSeek 可复用智谱搜索并可在本轮关闭', async () => {
     await fixture(origin, async page => {
       const search = page.getByRole('button', { name: '联网搜索', exact: true })
-      await page.waitForFunction(() => document.querySelector('.search-tool')?.disabled)
-      assert.equal(await search.isDisabled(), true)
+      assert.equal(await search.isDisabled(), false)
       await page.locator('.composer-editor').fill('只用 DeepSeek')
+      await page.locator('.composer-editor').press('Enter'); await done(page)
+      assert.equal(requests.at(-1).web_search, true)
+      await search.click()
+      await page.locator('.composer-editor').fill('不联网')
       await page.locator('.composer-editor').press('Enter'); await done(page)
       assert.equal(requests.at(-1).web_search, false)
     }, undefined, 'deepseek')
   })
-  await check('主动停止固定回复、结束后恢复发送', () => fixture(origin, async page => {
+  await check('主动停止后刷新仍可继续原任务', () => fixture(origin, async page => {
     mode = 'slow'
     await page.locator('.composer-editor').fill('长任务')
     await page.getByRole('button', { name: '发送', exact: true }).click()
@@ -388,9 +500,11 @@ async function run() {
     await page.getByText('对话内容被主动停止', { exact: true }).waitFor()
     assert.equal(await page.getByRole('button', { name: '停止', exact: true }).count(), 0)
     mode = 'normal'
-    await page.locator('.composer-editor').fill('再试一次')
-    await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
+    await page.reload()
+    await page.getByRole('button', { name: '继续上次任务' }).click(); await done(page)
     assert.equal(requests.length, 2)
+    assert.match(requests.at(-1).messages[0].content, /长任务/)
+    assert.equal(await page.getByRole('button', { name: '继续上次任务' }).count(), 0)
   }))
   await check('连接提前结束会报错、允许重新发送', () => fixture(origin, async page => {
     mode = 'broken'
@@ -398,8 +512,8 @@ async function run() {
     await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
     assert.match(await page.getByRole('alert').innerText(), /连接提前结束/)
     mode = 'normal'
-    await page.locator('.composer-editor').fill('恢复')
-    await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
+    await page.getByRole('button', { name: '继续上次任务' }).click(); await done(page)
+    assert.match(requests.at(-1).messages[0].content, /异常连接/)
     assert.equal(await page.getByRole('alert').count(), 0)
   }))
   await check('实时工具进度与结束清理', () => fixture(origin, async page => {
@@ -454,18 +568,74 @@ async function run() {
     assert.equal(draft, '')
     assert.equal(await page.getByRole('region', { name: '本聊天文件' }).getByText('第一份.md').count(), 1)
   }))
-  await check('工作文件夹请求先选文件，生成后逐份请求保存', () => fixture(origin, async page => {
+  await check('工作文件夹生成文件先确认，结果返回 Agent', () => fixture(origin, async page => {
     mode = 'workspace'
-    await page.locator('.composer-editor').fill('读取工作文件夹中的学习资料并生成报告')
-    await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
+    await page.getByRole('button', { name: '当前聊天项目' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('在工作文件夹生成报告')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('dialog', { name: '确认读取项目' })
+      .getByRole('button', { name: '允许本轮读取' }).click()
+    await page.getByRole('dialog', { name: '确认文件操作' }).waitFor()
+    await page.getByRole('dialog', { name: '确认文件操作' })
+      .getByRole('button', { name: '允许本次操作' }).click()
+    await done(page)
     const operations = await page.evaluate(() => ({
-      reads: window.__workspaceReads, saves: window.__workspaceSaves,
+      actions: window.__workspaceActions,
     }))
-    assert.equal(operations.reads.length, 1)
-    assert.match(operations.reads[0].purpose, /读取工作文件夹/)
-    assert.equal(requests.at(-1).attachment_ids.length, 1)
-    assert.equal(operations.saves.length, 1)
-    assert.equal(operations.saves[0].filename, 'report.md')
+    assert.equal(operations.actions.length, 1)
+    assert.equal(operations.actions[0].args.path, 'report.md')
+    assert.equal(requests.find(item => item.workspace_result)?.workspace_result.action, 'created')
+    assert.equal(requests.find(item => item.workspace_enabled)?.workspace_enabled, true)
+  }, undefined, 'zhipu', true))
+  await check('底部勾选后本轮同一路径连续读取', () => fixture(origin, async page => {
+    mode = 'workspace_read_repeat'
+    await page.getByRole('button', { name: '当前聊天项目' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('连续读取 notes.md')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('dialog', { name: '确认读取项目' })
+      .getByRole('button', { name: '允许本轮读取' }).click()
+    const approval = page.getByRole('dialog', { name: '确认文件操作' })
+    await approval.waitFor()
+    await approval.getByRole('checkbox').check()
+    await approval.getByRole('button', { name: '允许本次操作' }).click()
+    await done(page)
+    const actions = await page.evaluate(() => window.__workspaceActions)
+    assert.equal(actions.length, 2)
+    assert.deepEqual(actions.map(item => item.args.offset), [0, 8000])
+    assert.equal(await approval.count(), 0)
+  }, undefined, 'zhipu', true))
+  await check('旧项目读取也先在底部确认', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '当前聊天项目' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('检查项目代码')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const approval = page.getByRole('dialog', { name: '确认读取项目' })
+    await approval.waitFor()
+    await approval.getByRole('button', { name: '拒绝' }).click()
+    assert.equal(await page.evaluate(() => window.__projectReads.length), 0)
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await approval.getByRole('button', { name: '允许本轮读取' }).click()
+    await done(page)
+    assert.equal(await page.evaluate(() => window.__projectReads.length), 1)
+    assert.equal(requests.at(-1).project_context.project_name, 'demo')
+  }, undefined, 'zhipu', true))
+  await check('手动选择文件后也在底部确认才读取', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '读取本机文件' }).click()
+    const approval = page.getByRole('dialog', { name: '确认读取文件' })
+    await approval.waitFor()
+    assert.equal(await page.evaluate(() => window.__workspaceReads.length), 0)
+    await approval.getByRole('button', { name: '允许读取一次' }).click()
+    await page.getByRole('status').getByText(/已读取本机文件“学习.md”/).waitFor()
+    assert.equal(await page.evaluate(() => window.__workspaceReads.length), 1)
+  }, undefined, 'zhipu', true))
+  await check('桌面端可直接打开后台日志目录', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '打开后台日志文件夹' }).click()
+    assert.equal(await page.evaluate(() => window.__logsOpened), 1)
   }, undefined, 'zhipu', true))
   for (const width of [1440, 768, 390, 320]) {
     await check('布局宽度 ' + width + '：对齐、无横向溢出、侧栏伸缩', () => fixture(origin, async page => {

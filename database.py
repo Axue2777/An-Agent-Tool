@@ -93,16 +93,26 @@ def init_db():
             )
         if "assistant_name" not in columns:
             db.execute("ALTER TABLE conversations ADD COLUMN assistant_name TEXT NOT NULL DEFAULT '助手'")
+        # 旧聊天自动补默认格式；每段聊天可独立保存输入和回答格式。
+        for column in ("input_format", "output_format"):
+            if column not in columns:
+                db.execute(f"ALTER TABLE conversations ADD COLUMN {column} TEXT NOT NULL DEFAULT 'markdown'")
         message_columns = {row[1] for row in db.execute("PRAGMA table_info(messages)")}
         for column in ("reasoning", "provider", "model"):
             if column not in message_columns:
                 db.execute(f"ALTER TABLE messages ADD COLUMN {column} TEXT NOT NULL DEFAULT ''")
         if "failed" not in message_columns:
             db.execute("ALTER TABLE messages ADD COLUMN failed INTEGER NOT NULL DEFAULT 0")
+        if "failure_reason" not in message_columns:
+            db.execute("ALTER TABLE messages ADD COLUMN failure_reason TEXT NOT NULL DEFAULT ''")
+        if "output_format" not in message_columns:
+            db.execute("ALTER TABLE messages ADD COLUMN output_format TEXT NOT NULL DEFAULT 'markdown'")
+        if "input_format" not in message_columns:
+            db.execute("ALTER TABLE messages ADD COLUMN input_format TEXT NOT NULL DEFAULT 'markdown'")
 
 
 # 收到问题就保存：创建或更新会话，并追加最新用户消息。
-def save_user_message(conversation_id, content):
+def save_user_message(conversation_id, content, input_format="markdown"):
     chat_id = str(conversation_id)
     timestamp = now()
     # 用首次提问的前 30 个字符命名，将换行和连续空白合并为一个空格。
@@ -125,29 +135,30 @@ def save_user_message(conversation_id, content):
         """, (chat_id, title, timestamp, timestamp))
         # 在同一事务中完成命名和消息保存；后续消息不再触发自动命名。
         cursor = db.execute("""
-            INSERT INTO messages(conversation_id, role, content, created_at)
-            VALUES (?, 'user', ?, ?)
-        """, (chat_id, content, timestamp))
+            INSERT INTO messages(conversation_id, role, content, input_format, created_at)
+            VALUES (?, 'user', ?, ?, ?)
+        """, (chat_id, content, input_format, timestamp))
         return cursor.lastrowid
 
 
-def mark_user_message_failed(message_id):
+def mark_user_message_failed(message_id, reason=""):
     # 保留页面和 Markdown 中的失败提问，但以后请求模型时不带这条消息。
     with connect_db() as db:
-        db.execute("UPDATE messages SET failed = 1 WHERE id = ? AND role = 'user'", (message_id,))
+        db.execute("UPDATE messages SET failed = 1, failure_reason = ? "
+                   "WHERE id = ? AND role = 'user'", (str(reason)[:500], message_id))
 
 
 # 一轮成功后保存完整回答及工具结果，不逐片段反复写库。
-def save_assistant_message(conversation_id, content, tool_steps, *, reasoning="", provider="", model="", failed=False):
+def save_assistant_message(conversation_id, content, tool_steps, *, reasoning="", provider="", model="", failed=False, output_format="markdown"):
     chat_id = str(conversation_id)
     timestamp = now()
     with connect_db() as db:
         db.execute("""
             INSERT INTO messages(
-                conversation_id, role, content, tool_steps_json, reasoning, provider, model, failed, created_at
-            ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?)
+                conversation_id, role, content, tool_steps_json, reasoning, provider, model, failed, output_format, created_at
+            ) VALUES (?, 'assistant', ?, ?, ?, ?, ?, ?, ?, ?)
         """, (chat_id, content, json.dumps(tool_steps, ensure_ascii=False), reasoning,
-              provider, model, int(failed), timestamp))
+              provider, model, int(failed), output_format, timestamp))
         db.execute(
             "UPDATE conversations SET updated_at = ? WHERE id = ?",
             (timestamp, chat_id),
@@ -173,7 +184,8 @@ def get_conversation(conversation_id):
         if chat is None:
             return None
         rows = db.execute("""
-            SELECT id, role, content, tool_steps_json, reasoning, provider, model, failed, created_at
+            SELECT id, role, content, tool_steps_json, reasoning, provider, model, failed, input_format, output_format,
+                   failure_reason, created_at
             FROM messages WHERE conversation_id = ? ORDER BY id
         """, (str(conversation_id),)).fetchall()
     result = dict(chat)
@@ -185,11 +197,50 @@ def get_conversation(conversation_id):
     return result
 
 
+def get_previous_attempt(conversation_id, before_message_id):
+    """只读取本轮之前紧邻的一次尝试，避免把更早失败任务混入新问题。"""
+    with connect_db() as db:
+        previous = db.execute("""
+            SELECT id, content, failed, failure_reason FROM messages
+            WHERE conversation_id = ? AND role = 'user' AND id < ?
+            ORDER BY id DESC LIMIT 1
+        """, (str(conversation_id), before_message_id)).fetchone()
+        if previous is None:
+            return None
+        reply = db.execute("""
+            SELECT content, failed, tool_steps_json FROM messages
+            WHERE conversation_id = ? AND role = 'assistant' AND id > ? AND id < ?
+            ORDER BY id DESC LIMIT 1
+        """, (str(conversation_id), previous["id"], before_message_id)).fetchone()
+    if previous["failed"]:
+        status = "failed"
+    elif reply and reply["content"] == "对话内容被主动停止":
+        status = "stopped"
+    elif reply is None:
+        status = "incomplete"
+    else:
+        return None
+    return {
+        "status": status,
+        "request": previous["content"][:8000],
+        "reason": previous["failure_reason"][:500],
+        "tool_steps": json.loads(reply["tool_steps_json"]) if reply else [],
+    }
+
+
 # 每个会话的助手性格可随时调整，后续轮次读取最新设定。
 def update_persona(conversation_id, persona, assistant_name="助手"):
     with connect_db() as db:
         cursor = db.execute("UPDATE conversations SET persona = ?, assistant_name = ?, updated_at = ? WHERE id = ?",
                             (persona, assistant_name, now(), str(conversation_id)))
+        return cursor.rowcount > 0
+
+
+def update_chat_formats(conversation_id, input_format, output_format):
+    """仅更新指定聊天的格式，下次打开继续使用。"""
+    with connect_db() as db:
+        cursor = db.execute("UPDATE conversations SET input_format = ?, output_format = ? "
+                            "WHERE id = ?", (input_format, output_format, str(conversation_id)))
         return cursor.rowcount > 0
 
 

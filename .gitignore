@@ -23,6 +23,7 @@ agent.db-shm
 # 个人 OCR 测试图片与运行日志。
 ocr_test.png
 *.log
+/logs/
 
 /build/
 /dist/

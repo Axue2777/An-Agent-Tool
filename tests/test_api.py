@@ -8,6 +8,39 @@ from tests.support import AppCase
 
 
 class TestChatApi(AppCase):
+    def test_formats_are_persisted_per_chat_and_reach_model(self):
+        # 两段聊天的格式互不覆盖，回答的实际格式留在消息记录中。
+        other_id = uuid4()
+        database.create_conversation(self.chat_id)
+        database.create_conversation(other_id)
+        response = self.api.patch(f"/chat/history/{self.chat_id}/formats", json={
+            "input_format": "plain", "output_format": "json",
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(database.get_conversation(other_id)["output_format"], "markdown")
+        self.assertEqual(self.api.post("/chat", json=self.request()).status_code, 200)
+        self.assertEqual(self.agent.call_args.kwargs["input_format"], "plain")
+        self.assertEqual(self.agent.call_args.kwargs["output_format"], "json")
+        messages = database.get_conversation(self.chat_id)["messages"]
+        self.assertEqual(messages[0]["input_format"], "plain")
+        self.assertEqual(messages[1]["output_format"], "json")
+        invalid = self.api.patch(f"/chat/history/{self.chat_id}/formats", json={
+            "input_format": "html", "output_format": "markdown",
+        })
+        self.assertEqual(invalid.status_code, 422)
+
+    def test_approved_project_snapshot_reaches_agent_with_size_limit(self):
+        context = {"project_name": "demo", "files": [
+            {"path": "main.py", "content": "print(1)", "sha256": "a" * 64},
+        ]}
+        response = self.api.post("/chat", json=self.request("修改 main.py", project_context=context))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.agent.call_args.kwargs["project_context"], context)
+        self.assertEqual(self.api.post("/chat", json=self.request(
+            "修改 main.py", project_context={"project_name": "demo", "files": [
+                {"path": "huge.py", "content": "x" * 130000},
+            ]})).status_code, 422)
+
     def test_chat_saves_one_user_and_one_answer(self):
         response = self.api.post("/chat", json=self.request())
         self.assertEqual(response.status_code, 200)
@@ -87,11 +120,11 @@ class TestChatApi(AppCase):
         self.api.post("/chat", json=self.request(web_search=False))
         self.assertFalse(self.agent.call_args.kwargs["web_search"])
 
-    def test_legacy_deepseek_settings_never_call_search(self):
-        # 测试配置保留旧搜索开关，后端仍必须阻止混用智谱搜索。
+    def test_deepseek_can_use_separate_zhipu_search_key(self):
+        # 聊天用 DeepSeek，联网搜索单独使用用户保存的智谱密钥。
         self.api.post("/chat", json=self.request(web_search=True))
-        self.assertFalse(self.agent.call_args.kwargs["web_search"])
-        self.assertEqual(self.agent.call_args.kwargs["search_api_key"], "")
+        self.assertTrue(self.agent.call_args.kwargs["web_search"])
+        self.assertEqual(self.agent.call_args.kwargs["search_api_key"], "test-only-zhipu")
 
     def test_zhipu_search_uses_its_chat_key(self):
         from api_settings import Settings

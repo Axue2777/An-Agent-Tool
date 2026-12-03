@@ -52,6 +52,27 @@ class TestDatabase(SandboxCase):
         self.assertEqual([m["role"] for m in messages], ["user", "assistant"])
         self.assertEqual(messages[-1]["tool_steps"], steps)
 
+    def test_previous_stopped_or_failed_attempt_is_available_once(self):
+        chat_id = uuid4()
+        first = db.save_user_message(chat_id, "制作项目")
+        db.save_assistant_message(chat_id, "对话内容被主动停止", [
+            {"name": "workspace_action", "arguments": '{"operation":"write","path":"demo.py"}',
+             "result": {"action": "created"}},
+        ])
+        next_id = db.save_user_message(chat_id, "继续")
+        previous = db.get_previous_attempt(chat_id, next_id)
+        self.assertEqual(previous["status"], "stopped")
+        self.assertEqual(previous["request"], "制作项目")
+        self.assertEqual(previous["tool_steps"][0]["result"]["action"], "created")
+        db.mark_user_message_failed(next_id, "测试失败")
+        third = db.save_user_message(chat_id, "再次尝试")
+        previous = db.get_previous_attempt(chat_id, third)
+        self.assertEqual((previous["status"], previous["reason"]), ("failed", "测试失败"))
+        db.save_assistant_message(chat_id, "成功", [])
+        fourth = db.save_user_message(chat_id, "新问题")
+        self.assertIsNone(db.get_previous_attempt(chat_id, fourth))
+        self.assertEqual(first < next_id < third < fourth, True)
+
     def test_separate_conversations_and_missing_id(self):
         first, second = uuid4(), uuid4()
         db.save_user_message(first, "A")

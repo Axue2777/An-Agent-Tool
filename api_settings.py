@@ -175,8 +175,8 @@ def chat_base_url(config):
 
 
 def search_key(config):
-    # 搜索只属于智谱模式，始终使用当前智谱聊天密钥。
-    return config.zhipu_key.get_secret_value() if config.provider == "zhipu" else ""
+    # 搜索接口始终由智谱提供；聊天模型可以由用户单独选择。
+    return config.zhipu_key.get_secret_value()
 
 
 def require_chat(config):
@@ -192,7 +192,7 @@ def public_settings(config):
         **{name: getattr(config, name) for name in MODEL_FIELDS},
         "qwen_base_url": config.qwen_base_url,
         "custom_base_url": config.custom_base_url,
-        "search_enabled": config.provider == "zhipu" and config.search_enabled,
+        "search_enabled": config.search_enabled,
         "share_chat_key": config.provider == "zhipu",
         "chat_configured": bool(chat_key(config)),
         "search_configured": bool(search_key(config)),
@@ -288,8 +288,6 @@ def save_settings(update):
             raise HTTPException(422, "自定义接口需要可公开访问的 HTTPS Base URL。")
         if data["custom_base_url"] and not _valid_api_url(data["custom_base_url"]):
             raise HTTPException(422, "自定义接口地址格式不正确。")
-        if data["provider"] != "zhipu" and data["search_enabled"]:
-            raise HTTPException(422, "当前联网搜索仅支持智谱，请切换到智谱或关闭搜索。")
         # 兼容旧设置：独立搜索密钥留存，但不再参与请求。
         data["share_chat_key"] = data["provider"] == "zhipu"
         data["revision"] = uuid4().hex
@@ -382,8 +380,8 @@ def _test_connection(kind):
                 if not result.choices:
                     raise HTTPException(502, "模型接口没有返回预期结果。")
         else:
-            if config.provider != "zhipu" or not config.search_enabled or not search_key(config):
-                raise HTTPException(422, "请切换到智谱，开启搜索并配置智谱密钥。")
+            if not config.search_enabled or not search_key(config):
+                raise HTTPException(422, "请开启搜索并配置智谱密钥。")
             from search_tools import search_web
             result = search_web("Vue 官方文档", api_key=search_key(config))
             if result.get("error"):

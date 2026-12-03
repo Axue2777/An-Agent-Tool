@@ -10,6 +10,10 @@ def main():
     if not 1 <= args.port <= 65535:
         parser.error("端口必须在 1 到 65535 之间")
 
+    # 启动前接管输出；安装版关闭窗口后也能在用户数据目录查看报错。
+    from backend_logging import install_backend_logging
+    install_backend_logging()
+
     import uvicorn
     from main import app
 

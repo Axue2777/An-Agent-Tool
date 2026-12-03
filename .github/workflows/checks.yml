@@ -71,6 +71,10 @@ jobs:
       - name: Run isolated checks
         run: uv run --no-sync python tests/run_checks.py --browser
 
+      # 项目改动、检查点和桌面路径规则使用 Node 的临时目录测试。
+      - name: Check desktop project workflow
+        run: node --test tests/test_electron_security.cjs tests/test_project_workflow.cjs tests/test_workspace_ops.cjs tests/test_project_runner.cjs tests/test_terminal_runner.cjs
+
       # 即使测试失败，也保留指定的日志和截图，不上传 .env 或 records。
       - name: Upload check report
         if: always()

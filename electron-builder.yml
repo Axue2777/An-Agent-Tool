@@ -22,6 +22,8 @@ extraResources:
       - "!**/records/**"
 
 win:
+  # 原创多尺寸图标同时用于程序、快捷方式和安装包。
+  icon: fronted/public/agent-workspace-logo.ico
   target: nsis
 
 nsis:

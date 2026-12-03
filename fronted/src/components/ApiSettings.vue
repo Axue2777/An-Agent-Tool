@@ -43,14 +43,12 @@ const modelExamples = {
 const dirty = computed(() => JSON.stringify(form) !== baseline.value
   || Object.values(keys).some(Boolean) || Object.values(clearKeys).some(Boolean))
 const searchNote = computed(() => {
-  if (form.provider !== 'zhipu') return '当前独立联网搜索工具只支持智谱模式；其他服务商仍可聊天和使用本地资料库。'
   if (!form.search_enabled) return '联网搜索已禁用，本轮仅使用聊天模型 API。'
-  return '智谱聊天和智谱搜索使用同一把密钥，但仍调用两个不同接口，按各自规则计费。'
+  return '搜索使用智谱标准 API 密钥；聊天使用当前选中的模型密钥。两种接口分别计费。'
 })
 
 function changeProvider() {
-  // 仅手动切换服务商时重置搜索，不覆盖从后端读回的设置。
-  if (form.provider !== 'zhipu') form.search_enabled = false
+  // 切换聊天模型时保留联网选择，搜索仍使用单独配置的智谱密钥。
   form.share_chat_key = form.provider === 'zhipu'
 }
 
@@ -197,7 +195,7 @@ onMounted(async () => {
         </label>
         <!-- 聊天使用其他服务商时，也能单独填写智谱识图和生图密钥。 -->
         <label v-if="form.provider !== 'zhipu'">
-          智谱识图与生图密钥（可选）：{{ saved.has_zhipu_key ? '已保存' : '未配置' }}
+          智谱搜索、识图与生图密钥（可选）：{{ saved.has_zhipu_key ? '已保存' : '未配置' }}
           <input v-model="keys.zhipu_key" type="password" maxlength="256"
             autocomplete="new-password" :disabled="clearKeys.zhipu_key"
             placeholder="留空保留原智谱密钥" />
@@ -209,15 +207,15 @@ onMounted(async () => {
       <fieldset :disabled="working || busy || !loaded">
         <legend>联网搜索</legend>
         <label class="api-check"><input v-model="form.search_enabled" type="checkbox"
-          :disabled="form.provider !== 'zhipu'" />允许联网搜索</label>
+          />允许联网搜索</label>
         <p class="api-note">{{ searchNote }}</p>
-        <p v-if="form.provider === 'zhipu'" class="api-note">智谱须使用有对应接口权限的标准 API 密钥；编程套餐密钥不保证通用。开启搜索不代表每轮都会调用，实际执行见聊天工具记录。</p>
+        <p class="api-note">智谱须使用有对应接口权限的标准 API 密钥；编程套餐密钥不保证通用。开启搜索不代表每轮都会调用，实际执行见聊天工具记录。</p>
       </fieldset>
       <p v-if="failure" class="api-error" role="alert">{{ failure }}</p>
       <p v-if="notice" class="api-note" role="status">{{ notice }}</p>
       <footer class="api-actions">
         <button type="button" :disabled="working || busy || !loaded" @click="test('chat')"><PlugZap :size="16" />测试聊天</button>
-        <button type="button" :disabled="working || busy || !loaded || form.provider !== 'zhipu' || !form.search_enabled" @click="test('search')"><PlugZap :size="16" />测试搜索</button>
+        <button type="button" :disabled="working || busy || !loaded || !form.search_enabled" @click="test('search')"><PlugZap :size="16" />测试搜索</button>
         <button type="submit" :disabled="working || busy || !loaded"><Save :size="16" />{{ working ? '处理中…' : '保存' }}</button>
       </footer>
     </form>

@@ -274,8 +274,8 @@ TOOLS = [REPORT_TOOL, READ_ATTACHMENT_TOOL, SEARCH_TOOL,
 ## 验证顺序
 
 1. 完成第 3 步后，先执行 `npm.cmd --prefix fronted run build`，检查 Vue 编译。
-2. 完成第 4–6 步后，执行 `.\.venv\Scripts\python.exe tests\run_checks.py --browser`。旧测试若假设“新建按钮立即创建聊天”，应改成先填写/提交新界面，而不是删掉测试。
-3. 用 `.\.venv\Scripts\python.exe dev.py --built --desktop` 启动；新建“店员”聊天并上传库存 CSV，再问数量。
+2. 本文是旧版 Python 教学记录。当前检查命令见 [测试指南](../tests/README.md)。
+3. 当前使用 `npm.cmd run dev:desktop` 启动；新建聊天并上传库存 CSV，再问数量。
 4. 新建另一个空聊天问相同商品，必须回答“当前聊天没有对应库存资料”，不能沿用上个聊天的数据。
 
 这是一版**关键词检索**，不是向量/RAG 检索。文档用更短、更具体的关键词搜索会更准；以后需要语义检索再升级。真实库存可能变化，请只把 CSV 当作上传时的快照，并在回答中说明资料来源。

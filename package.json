@@ -9,9 +9,12 @@
   },
   "main": "electron/main.cjs",
   "scripts": {
+    "dev": "node scripts/dev.cjs",
+    "dev:desktop": "node scripts/dev.cjs --desktop",
+    "dev:built": "node scripts/dev.cjs --built",
     "desktop": "electron .",
     "build:frontend": "npm --prefix fronted run build",
-    "build:backend": ".\\.venv\\Scripts\\python.exe -m PyInstaller --noconfirm agent-backend.spec",
+    "build:backend": "node scripts/build-backend.cjs",
     "pack:desktop": "npm run build:frontend && npm run build:backend && electron-builder --win --x64 --dir --publish never",
     "dist:desktop": "npm run build:frontend && npm run build:backend && electron-builder --win nsis --x64 --publish never"
   },

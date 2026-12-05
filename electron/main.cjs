@@ -1,9 +1,9 @@
 
 const { app, BrowserWindow, dialog, shell, ipcMain } = require('electron')
-const { join, basename, resolve, extname, dirname, relative } = require('node:path')
+const { join, basename, resolve, extname, dirname, relative, parse } = require('node:path')
 const { writeFile, copyFile, readFile, realpath, stat, mkdir, access } = require('node:fs/promises')
 const { constants } = require('node:fs')
-const { randomUUID } = require('node:crypto')
+const { randomUUID, createHash } = require('node:crypto')
 const { createPolicy } = require('./security.cjs')
 const { createBackend } = require('./backend.cjs')
 const { validArtifactPath, validProjectPath, validChangePath, validFilename } = require('./local-files.cjs')
@@ -15,6 +15,7 @@ const { runProjectChecks } = require('./project-checks.cjs')
 const { checkedPath, executeWorkspaceAction } = require('./workspace-ops.cjs')
 const { prepareProjectRun, createProjectRunner } = require('./project-runner.cjs')
 const { createTerminalRunner } = require('./terminal-runner.cjs')
+const { classifyAction, finalRating, needsApproval } = require('./permission-policy.cjs')
 
 let backend = null
 let quitting = false
@@ -32,17 +33,23 @@ app.on('before-quit', () => {
 app.whenReady().then(async () => {
   projectRunner = createProjectRunner()
   terminalRunner = createTerminalRunner()
-  // 保留 dev.py 的外接开发模式；没有开发地址时自动启动 exe。
+  // 开发模式可连接外部 Vite；安装版直接启动 Go 后端并由它提供 Vue 页面。
   let address = app.isPackaged ? null : process.env.AGENT_FRONTEND_URL
   if (!address) {
     const executable = app.isPackaged
       ? join(process.resourcesPath, 'backend', 'agent-backend.exe')
       : join(__dirname, '..', 'dist', 'agent-backend', 'agent-backend.exe')
+    const staticDir = app.isPackaged
+      ? join(process.resourcesPath, 'frontend')
+      : join(__dirname, '..', 'fronted', 'dist')
+    const dataDir = app.isPackaged
+      ? join(process.env.LOCALAPPDATA || app.getPath('userData'), 'AgentWorkspace')
+      : join(__dirname, '..')
     backend = createBackend(executable, error => {
       if (quitting) return
       dialog.showErrorBox('后端停止运行', error.message)
       app.quit()
-    })
+    }, { staticDir, dataDir })
     address = await backend.start()
   }
 
@@ -73,7 +80,30 @@ app.whenReady().then(async () => {
   const workspaceConfig = join(app.getPath('userData'), 'workspace.json')
   const projectConfig = join(app.getPath('userData'), 'projects.json')
   const themeConfig = join(app.getPath('userData'), 'theme.json')
+  const permissionConfig = join(app.getPath('userData'), 'permissions.json')
+  const permissionAssessments = new Map()
   const pickedFiles = new Map()
+  async function permissionMode() {
+    try {
+      const value = JSON.parse(await readFile(permissionConfig, 'utf8'))
+      return value.mode === 'ai' ? 'ai' : 'manual'
+    } catch { return 'manual' }
+  }
+  function actionFingerprint(chatId, taskId, root, args) {
+    return createHash('sha256').update(JSON.stringify([chatId, taskId, root, args])).digest('hex')
+  }
+  async function consumeAssessment(chatId, taskId, root, args, assessmentId, approved) {
+    const assessment = permissionAssessments.get(assessmentId)
+    permissionAssessments.delete(assessmentId)
+    if (!assessment || Date.now() - assessment.created > 120000 ||
+        assessment.fingerprint !== actionFingerprint(chatId, taskId, root, args)) {
+      throw new Error('权限评分已失效，请重新评估操作')
+    }
+    if (needsApproval(await permissionMode(), assessment.rating.score) && approved !== true) {
+      throw new Error('本次操作需要用户确认')
+    }
+    return assessment.rating
+  }
   async function readTheme() {
     try {
       const saved = JSON.parse(await readFile(themeConfig, 'utf8'))
@@ -127,22 +157,30 @@ app.whenReady().then(async () => {
     return value
   }
   async function projectFolder(chatId) {
-    const root = await workspaceRoot()
-    if (!root) throw new Error('请先设置工作文件夹')
     let selected
     try { selected = JSON.parse(await readFile(projectConfig, 'utf8'))[checkedChatId(chatId)] }
     catch { return null }
-    if (!selected || selected.root !== root || typeof selected.relative !== 'string') return null
-    const folder = await realpath(join(root, selected.relative)).catch(() => null)
-    if (!folder || !insideWorkspace(root, folder) || !(await stat(folder)).isDirectory()) return null
+    if (!selected) return null
+    // 新配置直接保存用户通过系统选择器选定的绝对目录；兼容旧版相对路径配置。
+    let folder = null
+    if (typeof selected.folder === 'string') {
+      folder = await realpath(selected.folder).catch(() => null)
+      if (!folder || folder !== selected.folder) return null
+    } else {
+      const root = await workspaceRoot()
+      if (!root || selected.root !== root || typeof selected.relative !== 'string') return null
+      folder = await realpath(join(root, selected.relative)).catch(() => null)
+      if (!folder || !insideWorkspace(root, folder)) return null
+    }
+    if (!(await stat(folder)).isDirectory()) return null
     return folder
   }
-  async function rememberProject(chatId, root, folder) {
+  async function rememberProject(chatId, folder) {
     checkedChatId(chatId)
     let selections = {}
     try { selections = JSON.parse(await readFile(projectConfig, 'utf8')) }
     catch { /* 第一次使用时还没有配置 */ }
-    selections[chatId] = { root, relative: relative(root, folder) }
+    selections[chatId] = { folder }
     await mkdir(app.getPath('userData'), { recursive: true })
     await writeFile(projectConfig, JSON.stringify(selections), 'utf8')
   }
@@ -158,6 +196,18 @@ app.whenReady().then(async () => {
   ipcMain.handle('get-workspace', async event => {
     requireCurrentWindow(event)
     return { folder: await workspaceRoot() }
+  })
+  ipcMain.handle('get-permission-mode', async event => {
+    requireCurrentWindow(event)
+    return { mode: await permissionMode() }
+  })
+  ipcMain.handle('set-permission-mode', async (event, mode) => {
+    requireCurrentWindow(event)
+    if (!['manual', 'ai'].includes(mode)) throw new Error('权限模式无效')
+    await mkdir(app.getPath('userData'), { recursive: true })
+    await writeFile(permissionConfig, JSON.stringify({ mode }), 'utf8')
+    permissionAssessments.clear()
+    return { mode }
   })
   // 主题配置与图片存于安装版的用户数据目录，端口变化或重开窗口不会丢失。
   ipcMain.handle('get-theme', async event => {
@@ -237,75 +287,77 @@ app.whenReady().then(async () => {
     return { folder }
   })
 
-  // 模型只能提出相对路径；主进程验证路径，显示实际目标，再逐次执行用户批准的操作。
-  ipcMain.handle('workspace-action', async (event, conversationId, args, provider, taskId) => {
+  // 主进程在操作前评分。发给模型的只有固定类别和标签，具体路径与内容留在本机。
+  ipcMain.handle('assess-workspace-action', async (event, conversationId, args, taskId) => {
+    requireCurrentWindow(event)
+    checkedChatId(conversationId)
+    checkedChatId(taskId)
+    const root = await projectFolder(conversationId)
+    if (!root) throw new Error('请先为当前聊天选择项目文件夹')
+    if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('文件操作参数无效')
+    checkedPurpose(args.purpose)
+    await checkedPath(root, args.path, ['list', 'search', 'run', 'terminal'].includes(args.operation))
+    if (['move', 'copy'].includes(args.operation)) await checkedPath(root, args.destination)
+    const classified = classifyAction(args)
+    // 工作文件夹以外（包括桌面）、整盘及用户主目录一律人工确认。
+    const configuredRoot = await workspaceRoot()
+    if (!configuredRoot || !insideWorkspace(configuredRoot, root) ||
+        root === parse(root).root || root === app.getPath('home')) {
+      classified.floor = Math.max(classified.floor, 9)
+      if (!classified.tags.includes('sensitive_path')) classified.tags.push('sensitive_path')
+    }
+    let modelRating = null
+    try {
+      const response = await fetch(`${target.origin}/chat/permissions/score`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: classified.operation, tags: classified.tags }),
+        redirect: 'error', signal: AbortSignal.timeout(25000),
+      })
+      if (response.ok) modelRating = await response.json()
+    } catch { /* 模型失效时按 10 分处理，绝不自动执行 */ }
+    const rating = finalRating(classified, modelRating)
+    const mode = await permissionMode()
+    const id = randomUUID()
+    for (const [oldId, entry] of permissionAssessments) {
+      if (Date.now() - entry.created > 120000) permissionAssessments.delete(oldId)
+    }
+    permissionAssessments.set(id, {
+      created: Date.now(), fingerprint: actionFingerprint(conversationId, taskId, root, args), rating,
+    })
+    return { id, ...rating, mode, requires_approval: needsApproval(mode, rating.score) }
+  })
+
+  // 模型只能操作当前聊天所选项目；执行时核对评分对应的原始参数与用户确认。
+  ipcMain.handle('workspace-action', async (event, conversationId, args, provider, taskId, assessmentId, approved) => {
     requireCurrentWindow(event)
     checkedChatId(conversationId)
     // 当前聊天选中项目后，所有模型文件操作都以该项目为根，不能碰同一工作文件夹里的其他项目。
     const root = await projectFolder(conversationId)
     if (!root) throw new Error('请先为当前聊天选择项目文件夹')
+    const rating = await consumeAssessment(conversationId, taskId, root, args, assessmentId, approved)
     if (!args || typeof args !== 'object' || Array.isArray(args)) throw new Error('文件操作参数无效')
     const operation = args.operation
     if (!['list', 'search', 'read', 'write', 'mkdir', 'move', 'copy', 'delete', 'save_artifact', 'run', 'terminal'].includes(operation)) {
       throw new Error('不支持的文件操作')
     }
-    const purpose = checkedPurpose(args.purpose)
+    checkedPurpose(args.purpose)
     const path = await checkedPath(root, args.path, ['list', 'search', 'run', 'terminal'].includes(operation))
-    const destination = ['move', 'copy'].includes(operation)
-      ? await checkedPath(root, args.destination) : null
+    if (['move', 'copy'].includes(operation)) await checkedPath(root, args.destination)
     if (operation === 'terminal') {
       checkedChatId(taskId)
       if (typeof args.command !== 'string' || !args.command.trim()
           || args.command.length > 2000 || args.command.includes('\0')
           || !Number.isInteger(args.timeout_seconds) || args.timeout_seconds < 1
           || args.timeout_seconds > 180) throw new Error('终端命令或超时无效')
-      const approval = await dialog.showMessageBox(win, {
-        type: 'question', buttons: ['拒绝', '运行这条命令'], defaultId: 0, cancelId: 0,
-        message: '允许 Agent 运行这条 PowerShell 命令？',
-        detail: `工作目录：${path}\n用途：${purpose}\n完整命令：\n${args.command}\n` +
-          '命令会以当前 Windows 用户权限执行，可能访问工作文件夹以外的文件和网络。输出会交回模型并记入聊天。',
-      })
-      if (approval.response !== 1) return { error: '用户拒绝运行终端命令' }
-      return terminalRunner.execute(root, args, taskId)
+      return { ...await terminalRunner.execute(root, args, taskId), permission_score: rating.score }
     }
     if (operation === 'run') {
-      // 准备命令前会读取项目配置；先单独确认这一读取动作。
-      if (['install', 'start', 'test'].includes(args.run_action)) {
-        const fileToRead = args.runtime === 'node' ? 'package.json（安装时还会检查 package-lock.json）'
-          : args.run_action === 'start' ? args.entry : null
-        if (fileToRead) {
-          const readApproval = await dialog.showMessageBox(win, {
-            type: 'question', buttons: ['拒绝', '允许读取'], defaultId: 0, cancelId: 0,
-            message: `允许读取项目配置“${fileToRead}”以准备运行？`,
-            detail: `项目：${path}\n用途：${purpose}\n读取后还会单独确认实际命令。`,
-          })
-          if (readApproval.response !== 1) return { error: '用户拒绝读取项目配置' }
-        }
-      }
       const plan = await prepareProjectRun(root, args)
-      const runApproval = await dialog.showMessageBox(win, {
-        type: 'question', buttons: ['拒绝', '运行本次操作'], defaultId: 0, cancelId: 0,
-        message: `允许 Agent 对项目执行 ${args.run_action}？`,
-        detail: `项目：${path}\n用途：${purpose}\n命令：${plan.display || args.run_action}\n项目脚本：${plan.script || '无'}\n项目代码以当前 Windows 用户权限执行。`,
-      })
-      if (runApproval.response !== 1) return { error: '用户拒绝运行项目' }
-      return projectRunner.execute(root, args, plan)
+      return { ...await projectRunner.execute(root, args, plan), permission_score: rating.score }
     }
     if (operation === 'save_artifact' && (!validArtifactPath(args.artifact_url)
         || !args.artifact_url.startsWith(`/chat/files/${conversationId}/`))) {
       throw new Error('生成物地址无效')
-    }
-    const labels = { list: '列出目录', search: '搜索项目文件', read: '读取文件', write: '生成或修改文件',
-      mkdir: '创建文件夹', move: '移动文件或文件夹', copy: '复制文件或文件夹',
-      delete: '移到回收目录', save_artifact: '保存生成物' }
-    // 读取和列目录已在聊天框底部逐次批准；写入与执行仍要由主进程复核。
-    if (!['read', 'list', 'search'].includes(operation)) {
-      const approval = await dialog.showMessageBox(win, {
-        type: 'question', buttons: ['拒绝', '允许本次操作'], defaultId: 0, cancelId: 0,
-        message: `允许 Agent ${labels[operation]}？`,
-        detail: `位置：${path}${destination ? `\n目标：${destination}` : ''}\n用途：${purpose}\n接收方：${String(provider || '当前聊天模型').slice(0, 60)}${operation === 'write' ? `\n新内容：\n${String(args.content || '').slice(0, 3000)}` : ''}`,
-      })
-      if (approval.response !== 1) return { error: '用户拒绝本次文件操作' }
     }
     // PDF、Office 文档和图片沿用现有解析流程，返回附件编号供模型按需分段读取。
     if (operation === 'read' && ['.pdf', '.docx', '.xlsx', '.pptx', '.png', '.jpg', '.jpeg']
@@ -320,13 +372,13 @@ app.whenReady().then(async () => {
       })
       const result = await response.json().catch(() => ({}))
       if (!response.ok) throw new Error(`文档解析失败：${result.detail || response.status}`)
-      return { path: args.path, ...result,
+      return { path: args.path, ...result, permission_score: rating.score,
         note: '文档文字请继续调用 read_attachment。图片只提取了文字，视觉内容需要用户单独点击识图。' }
     }
-    return executeWorkspaceAction(root, args, async relativeUrl => {
+    return { ...await executeWorkspaceAction(root, args, async relativeUrl => {
       if (!validArtifactPath(relativeUrl)) throw new Error('生成物地址无效')
       return artifactBytes(relativeUrl)
-    })
+    }), permission_score: rating.score }
   })
 
   ipcMain.handle('cancel-workspace-task', (event, taskId) => {
@@ -334,22 +386,19 @@ app.whenReady().then(async () => {
     return terminalRunner.cancel(checkedChatId(taskId))
   })
 
-  // 每段聊天绑定一个现有项目，路径只保存在桌面端的用户配置里。
+  // 每段聊天通过系统选择器绑定一个现有目录，可以是桌面上的项目。
   ipcMain.handle('choose-project', async (event, chatId) => {
     requireCurrentWindow(event)
     checkedChatId(chatId)
-    const root = await workspaceRoot()
-    if (!root) throw new Error('请先设置工作文件夹')
+    const root = await projectFolder(chatId) || await workspaceRoot()
     const choice = await dialog.showOpenDialog(win, {
-      title: '选择工作文件夹里的现有项目', defaultPath: root,
+      title: '选择当前聊天允许操作的文件夹', defaultPath: root || app.getPath('documents'),
       properties: ['openDirectory'],
     })
     if (choice.canceled || !choice.filePaths.length) return { canceled: true }
     const folder = await realpath(choice.filePaths[0])
-    if (!insideWorkspace(root, folder) || !(await stat(folder)).isDirectory()) {
-      throw new Error('项目必须位于工作文件夹内')
-    }
-    await rememberProject(chatId, root, folder)
+    if (!(await stat(folder)).isDirectory()) throw new Error('请选择现有文件夹')
+    await rememberProject(chatId, folder)
     return { canceled: false, path: folder, name: basename(folder) }
   })
   ipcMain.handle('get-project', async (event, chatId) => {
@@ -368,12 +417,14 @@ app.whenReady().then(async () => {
     await writeFile(projectConfig, JSON.stringify(selections), 'utf8')
     return { cleared: true }
   })
-  ipcMain.handle('read-project', async (event, chatId, purpose, provider) => {
+  ipcMain.handle('read-project', async (event, chatId, purpose, provider, assessmentId, approved) => {
     requireCurrentWindow(event)
     const folder = await projectFolder(checkedChatId(chatId))
     if (!folder) throw new Error('请先在当前聊天选择项目')
     // 本轮读取许可已在聊天框底部确认；桌面端再次限制项目位置与快照体积。
     checkedPurpose(purpose)
+    await consumeAssessment(chatId, chatId, folder,
+      { operation: 'list', path: '.', purpose }, assessmentId, approved)
     return { canceled: false, ...await snapshotProject(folder, { focus: purpose }) }
   })
   ipcMain.handle('preview-project-changes', async (event, chatId, relativeUrl) => {
@@ -454,7 +505,38 @@ app.whenReady().then(async () => {
     return { canceled: false, token, filename: basename(filePath), path: filePath }
   })
 
-  ipcMain.handle('read-picked-workspace-file', async (event, conversationId, token, purpose) => {
+  // 桌面等任意位置的单个文件仍须本人批准；AI 只给出抽象风险评分。
+  ipcMain.handle('assess-picked-workspace-file', async (event, conversationId, token, purpose) => {
+    requireCurrentWindow(event)
+    checkedChatId(conversationId)
+    checkedPurpose(purpose)
+    const selected = pickedFiles.get(token)
+    if (!selected || selected.conversationId !== conversationId || Date.now() - selected.created > 300000) {
+      throw new Error('文件选择已过期，请重新选择')
+    }
+    const classified = classifyAction({ operation: 'read', path: selected.filePath })
+    classified.floor = Math.max(classified.floor, 7)
+    let modelRating = null
+    try {
+      const response = await fetch(`${target.origin}/chat/permissions/score`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ operation: classified.operation, tags: classified.tags }),
+        redirect: 'error', signal: AbortSignal.timeout(25000),
+      })
+      if (response.ok) modelRating = await response.json()
+    } catch { /* 评分失效按 10 分处理 */ }
+    const rating = finalRating(classified, modelRating)
+    const id = randomUUID()
+    for (const [oldId, entry] of permissionAssessments) {
+      if (Date.now() - entry.created > 120000) permissionAssessments.delete(oldId)
+    }
+    permissionAssessments.set(id, { created: Date.now(),
+      fingerprint: actionFingerprint(conversationId, token, selected.filePath,
+        { operation: 'read', path: selected.filePath, purpose }), rating })
+    return { id, ...rating, requires_approval: true }
+  })
+
+  ipcMain.handle('read-picked-workspace-file', async (event, conversationId, token, purpose, assessmentId, approved) => {
     requireCurrentWindow(event)
     checkedChatId(conversationId)
     checkedPurpose(purpose)
@@ -468,6 +550,13 @@ app.whenReady().then(async () => {
     const filePath = await realpath(selected.filePath)
     if (filePath !== selected.filePath) {
       throw new Error('文件位置已变化，请重新选择')
+    }
+    const assessment = permissionAssessments.get(assessmentId)
+    permissionAssessments.delete(assessmentId)
+    if (!assessment || Date.now() - assessment.created > 120000 || approved !== true ||
+        assessment.fingerprint !== actionFingerprint(conversationId, token, filePath,
+          { operation: 'read', path: filePath, purpose })) {
+      throw new Error('桌面文件需要重新评分并由你确认')
     }
     const info = await stat(filePath)
     if (!info.isFile() || info.size > 10 * 1024 * 1024) throw new Error('文件已变化或过大')

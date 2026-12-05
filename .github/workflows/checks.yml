@@ -17,12 +17,9 @@ concurrency:
 
 jobs:
   checks:
-    name: Python and Vue checks
+    name: Go, Vue and desktop checks
     runs-on: windows-latest
     timeout-minutes: 20
-    env:
-      PYTHONUTF8: "1"
-      PYTHONDONTWRITEBYTECODE: "1"
     defaults:
       run:
         shell: pwsh
@@ -32,17 +29,11 @@ jobs:
         with:
           persist-credentials: false
 
-      # 使用项目已有 uv.lock 恢复后端环境，不另写一份重复的依赖清单。
-      - name: Set up uv and Python
-        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884 # v10.3.0
+      - name: Set up Go
+        uses: actions/setup-go@v6
         with:
-          version: "0.12.9"
-          python-version: "3.11"
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Install backend dependencies
-        run: uv sync --locked
+          go-version-file: backend-go/go.mod
+          cache-dependency-path: backend-go/go.sum
 
       - name: Set up Node
         uses: actions/setup-node@v7
@@ -58,6 +49,9 @@ jobs:
         working-directory: fronted
         run: npm ci
 
+      - name: Install desktop dependencies
+        run: npm ci
+
       - name: Install browser test dependencies
         working-directory: tests
         run: npm ci
@@ -67,13 +61,27 @@ jobs:
         working-directory: tests
         run: npx playwright install msedge
 
-      # 复用本地同一入口；失败的退出码会让整个工作流标红。
-      - name: Run isolated checks
-        run: uv run --no-sync python tests/run_checks.py --browser
+      - name: Check Go backend
+        working-directory: backend-go
+        env:
+          GOMAXPROCS: "2"
+        run: |
+          go test -p 1 ./...
+          go vet -p 1 ./...
+
+      - name: Build frontend and run browser checks
+        run: |
+          npm run build:frontend
+          node tests/browser_checks.cjs
 
       # 项目改动、检查点和桌面路径规则使用 Node 的临时目录测试。
       - name: Check desktop project workflow
-        run: node --test tests/test_electron_security.cjs tests/test_project_workflow.cjs tests/test_workspace_ops.cjs tests/test_project_runner.cjs tests/test_terminal_runner.cjs
+        run: node --test tests/test_chat_stream.mjs tests/test_electron_security.cjs tests/test_project_workflow.cjs tests/test_workspace_ops.cjs tests/test_project_runner.cjs tests/test_terminal_runner.cjs
+
+      - name: Check packaged Go backend
+        run: |
+          npm run pack:desktop
+          node tests/smoke_packaged.cjs
 
       # 即使测试失败，也保留指定的日志和截图，不上传 .env 或 records。
       - name: Upload check report

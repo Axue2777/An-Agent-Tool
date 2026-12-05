@@ -2,7 +2,7 @@ appId: com.agentworkspace.desktop
 productName: AgentWorkspace
 asar: true
 
-# 与 Python 的 dist 分开，避免输出覆盖后端打包产物。
+# 桌面安装包统一携带 Go 后端和构建好的 Vue 页面。
 directories:
   output: release
 
@@ -11,15 +11,19 @@ files:
   - "electron/**/*.cjs"
   - "package.json"
 
-# 后端必须放在压缩归档外，并保留整个目录结构。
+# 只收 Go 可执行文件，保留原有敏感文件排除规则。
 extraResources:
   - from: "dist/agent-backend"
     to: "backend"
     filter:
-      - "**/*"
+      - "agent-backend.exe"
       - "!**/.env*"
       - "!**/agent.db*"
       - "!**/records/**"
+  - from: "fronted/dist"
+    to: "frontend"
+    filter:
+      - "**/*"
 
 win:
   # 原创多尺寸图标同时用于程序、快捷方式和安装包。

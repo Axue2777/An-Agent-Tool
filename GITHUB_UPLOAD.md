@@ -48,7 +48,7 @@ git status --short --ignored
 
 预期真实 .env、records、agent.db、.venv、node_modules 不进入提交。空白的 .env.example 应提交。
 
-ocr_demo.py、ocr_utils.py 包含的是本地程序路径，不是 API Key，可以作为源码提交。ocr_test.png 作为个人测试图片已排除；其他个人文件仍需自行检查。
+当前软件后端位于 `backend-go/`，上传前确认没有把 `.env`、聊天数据库、`records/` 和本地构建产物加入提交。其他个人文件仍需自行检查。
 
 ## 4. 暂存并提交
 

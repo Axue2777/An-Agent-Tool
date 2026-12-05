@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..')
 const artifacts = path.join(__dirname, '_artifacts')
 const A = '11111111-1111-4111-8111-111111111111'
 const B = '22222222-2222-4222-8222-222222222222'
-let chats, mode, settingsProvider, requests, pending, server, browser
+let chats, mode, settingsProvider, requests, pending, server, browser, sharedMemories
 const checks = []
 const runtimeErrors = []
 const body = '# Vue 学习\n\n**重点内容**\n\n| 名称 | 说明 |\n| --- | --- |\n| computed | 缓存 |\n\n' +
@@ -32,6 +32,7 @@ function reset() {
   settingsProvider = 'zhipu'
   requests = []
   pending = null
+  sharedMemories = []
 }
 async function readBody(req) {
   const parts = []
@@ -75,6 +76,19 @@ async function handle(req, res) {
     }
     return json(res, { conversations: [...chats.values()].map(({ messages, ...chat }) => chat) })
   }
+  if (parts[0] === 'chat' && parts[1] === 'memories' && parts[2] === 'shared') {
+    if (req.method === 'GET') return json(res, { items: sharedMemories })
+    if (req.method === 'POST') {
+      const item = { id: randomUUID(), content: JSON.parse((await readBody(req)).toString()).content }
+      sharedMemories.unshift(item)
+      return json(res, item, 201)
+    }
+    const item = sharedMemories.find(entry => entry.id === parts[3])
+    if (!item) return json(res, { detail: '不存在' }, 404)
+    if (req.method === 'PATCH') item.content = JSON.parse((await readBody(req)).toString()).content
+    if (req.method === 'DELETE') sharedMemories = sharedMemories.filter(entry => entry.id !== item.id)
+    return json(res, { updated: true, deleted: true })
+  }
   if (parts[0] === 'chat' && parts[1] === 'history' && parts[3] === 'knowledge') {
     const chat = chats.get(parts[2])
     if (!chat) return json(res, { detail: '聊天不存在' }, 404)
@@ -94,6 +108,25 @@ async function handle(req, res) {
   if (parts[0] === 'chat' && parts[1] === 'history') {
     const chat = chats.get(parts[2])
     if (!chat) return json(res, { detail: '不存在' }, 404)
+    if (parts[3] === 'memory-settings' && req.method === 'PATCH') {
+      const update = JSON.parse((await readBody(req)).toString())
+      Object.assign(chat, update)
+      return json(res, update)
+    }
+    if (parts[3] === 'memories' && req.method === 'GET') {
+      return json(res, { items: chat.messages.map((message, id) => ({ id: id + 1,
+        role: message.role, content: message.content })) })
+    }
+    if (parts[3] === 'memory-preview' && req.method === 'POST') {
+      await readBody(req)
+      const items = mode === 'memory' ? [{ scope: 'isolated', id: '1', role: 'user',
+        content: '旧项目用 Vue 编写', digest: 'test-digest-1' }] : []
+      if (mode === 'memory' && chat.shared_memory_enabled && sharedMemories.length) {
+        items.push({ scope: 'shared', id: sharedMemories[0].id,
+          content: sharedMemories[0].content, digest: 'test-digest-2' })
+      }
+      return json(res, { items })
+    }
     if (parts[3] === 'files') return json(res, { attachments: chat.attachments || [], knowledge: chat.knowledge || [] })
     if (parts[3] === 'attachments' && req.method === 'DELETE') {
       chat.attachments = (chat.attachments || []).filter(file => file.id !== parts[4])
@@ -231,12 +264,23 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
     window.__workspaceReads = []
     window.__workspaceSaves = []
     window.__workspaceActions = []
+    window.__permissionMode = 'manual'
     window.__logsOpened = 0
     window.__projectReads = []
     window.__testProjects = {}
     window.__testTheme = { color: '', opacity: 0.35, image: '' }
     window.agentDesktop = {
       getWorkspace: async () => ({ folder: 'D:\\WorkFiles' }),
+      getPermissionMode: async () => ({ mode: window.__permissionMode }),
+      setPermissionMode: async mode => { window.__permissionMode = mode; return { mode } },
+      assessWorkspaceAction: async (chatId, args, taskId) => {
+        const score = Number.isInteger(window.__forcePermissionScore)
+          ? window.__forcePermissionScore
+          : ['run', 'terminal', 'delete', 'move'].includes(args.operation) ? 9 : 5
+        return { id: `${taskId}:${args.path}`, score, reason: '测试评分',
+          mode: window.__permissionMode,
+          requires_approval: window.__permissionMode === 'manual' || score >= 7 }
+      },
       getTheme: async () => window.__testTheme,
       saveTheme: async (color, opacity) => { Object.assign(window.__testTheme, { color, opacity }) },
       chooseThemeImage: async () => {
@@ -253,8 +297,8 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
       clearProject: async chatId => { delete window.__testProjects[chatId]; return { cleared: true } },
       listProjectCheckpoints: async () => [],
       openBackendLogs: async () => { window.__logsOpened += 1 },
-      readProject: async (chatId, purpose, provider) => {
-        window.__projectReads.push({ chatId, purpose, provider })
+      readProject: async (chatId, purpose, provider, assessmentId, approved) => {
+        window.__projectReads.push({ chatId, purpose, provider, assessmentId, approved })
         return { canceled: false, project_name: 'demo', files: [],
           omitted: [], omitted_count: 0, total_files: 0 }
       },
@@ -264,6 +308,8 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
       },
       pickWorkspaceFile: async () => ({ canceled: false, token: 'picked-test',
         filename: '学习.md', path: 'D:\\WorkFiles\\学习.md' }),
+      assessPickedWorkspaceFile: async () => ({ id: 'picked-score', score: 7,
+        reason: '读取本机文件需确认', requires_approval: true }),
       readPickedWorkspaceFile: async (chatId, token, purpose) => {
         window.__workspaceReads.push({ chatId, token, purpose })
         return { canceled: false, file_id: fileId, filename: '学习.md', kind: 'document' }
@@ -272,8 +318,8 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
         window.__workspaceSaves.push({ url, filename, purpose })
         return { canceled: false, path: `D:\\WorkFiles\\${filename}` }
       },
-      workspaceAction: async (chatId, args, provider) => {
-        window.__workspaceActions.push({ chatId, args, provider })
+      workspaceAction: async (chatId, args, provider, taskId, assessmentId, approved) => {
+        window.__workspaceActions.push({ chatId, args, provider, taskId, assessmentId, approved })
         return args.operation === 'read'
           ? { path: args.path, content: '内容', next_offset: null }
           : { action: 'created', path: args.path }
@@ -369,7 +415,7 @@ async function run() {
   await check('项目选择仅属于当前聊天', () => fixture(origin, async page => {
     await page.getByRole('button', { name: '当前聊天项目' }).click()
     const panel = page.getByRole('dialog', { name: '当前聊天项目' })
-    await panel.getByRole('button', { name: '选择项目文件夹' }).click()
+    await panel.getByRole('button', { name: '选择允许操作的文件夹' }).click()
     await panel.getByRole('button', { name: '完成' }).click()
     await page.getByText('当前代码项目：D:\\WorkFiles\\demo').waitFor()
     await page.getByRole('button', { name: '报告草稿', exact: true }).click(); await done(page)
@@ -393,6 +439,35 @@ async function run() {
     await page.getByRole('button', { name: '发送', exact: true }).click(); await done(page)
     assert.equal(requests.at(-1).thinking, true)
   }, undefined, 'deepseek'))
+  await check('隔离和通开记忆按聊天设置，命中后逐项确认', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '检索记忆' }).click()
+    const panel = page.getByRole('dialog', { name: '检索记忆' })
+    await panel.getByRole('checkbox', { name: '通开式检索记忆' }).check()
+    await panel.getByRole('textbox', { name: '新增通开记忆' }).fill('我偏好 Vue')
+    await panel.getByRole('button', { name: '保存通开记忆' }).click()
+    assert.equal(sharedMemories.length, 1)
+    await panel.getByRole('button', { name: '关闭' }).click()
+    mode = 'memory'
+    await page.locator('.composer-editor').fill('Vue 项目')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const approval = page.getByRole('dialog', { name: '确认检索记忆' })
+    await approval.getByText('旧项目用 Vue 编写').waitFor()
+    await approval.getByRole('button', { name: '发送勾选记忆' }).click()
+    await done(page)
+    assert.deepEqual(requests.at(-1).approved_memories.isolated_message_ids, [1])
+    assert.deepEqual(requests.at(-1).approved_memories.shared_memory_ids, [sharedMemories[0].id])
+    assert.equal(requests.at(-1).approved_memories.digests['isolated:1'], 'test-digest-1')
+    await page.locator('.composer-editor').fill('Vue 项目')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await approval.getByRole('button', { name: '不用记忆继续' }).click()
+    await done(page)
+    assert.deepEqual(requests.at(-1).approved_memories.isolated_message_ids, [])
+    assert.deepEqual(requests.at(-1).approved_memories.shared_memory_ids, [])
+    await page.getByRole('button', { name: '报告草稿', exact: true }).click(); await done(page)
+    await page.getByRole('button', { name: '检索记忆' }).click()
+    assert.equal(await page.getByRole('dialog', { name: '检索记忆' })
+      .getByRole('checkbox', { name: '通开式检索记忆' }).isChecked(), false)
+  }))
   await check('各聊天草稿隔离、刷新恢复', () => fixture(origin, async page => {
     await page.getByRole('textbox', { name: '消息', exact: true }).fill('Vue 草稿')
     await page.getByRole('button', { name: '报告草稿', exact: true }).click(); await done(page)
@@ -571,7 +646,7 @@ async function run() {
   await check('工作文件夹生成文件先确认，结果返回 Agent', () => fixture(origin, async page => {
     mode = 'workspace'
     await page.getByRole('button', { name: '当前聊天项目' }).click()
-    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择允许操作的文件夹' }).click()
     await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
     await page.locator('.composer-editor').fill('在工作文件夹生成报告')
     await page.getByRole('button', { name: '发送', exact: true }).click()
@@ -589,10 +664,34 @@ async function run() {
     assert.equal(requests.find(item => item.workspace_result)?.workspace_result.action, 'created')
     assert.equal(requests.find(item => item.workspace_enabled)?.workspace_enabled, true)
   }, undefined, 'zhipu', true))
-  await check('底部勾选后本轮同一路径连续读取', () => fixture(origin, async page => {
+  await check('AI 模式低分自动执行，高分仍需确认', () => fixture(origin, async page => {
+    mode = 'workspace'
+    await page.getByRole('button', { name: '当前聊天项目' }).click()
+    const panel = page.getByRole('dialog', { name: '当前聊天项目' })
+    await panel.getByRole('button', { name: '选择允许操作的文件夹' }).click()
+    await panel.getByLabel('Agent 文件权限模式').selectOption('ai')
+    await panel.getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('生成低风险文件')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await done(page)
+    assert.equal((await page.evaluate(() => window.__workspaceActions))[0].approved, false)
+    assert.equal((await page.evaluate(() => window.__projectReads))[0].approved, false)
+    await page.evaluate(() => { window.__forcePermissionScore = 8 })
+    await page.locator('.composer-editor').fill('生成高风险文件')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('dialog', { name: '确认读取项目' })
+      .getByRole('button', { name: '允许本轮读取' }).click()
+    const approval = page.getByRole('dialog', { name: '确认文件操作' })
+    await approval.getByText('高风险警告', { exact: false }).waitFor()
+    assert.equal((await page.evaluate(() => window.__workspaceActions)).length, 1)
+    await approval.getByRole('button', { name: '允许本次操作' }).click()
+    await done(page)
+    assert.equal((await page.evaluate(() => window.__workspaceActions))[1].approved, true)
+  }, undefined, 'zhipu', true))
+  await check('手动模式每次读取同一路径都确认', () => fixture(origin, async page => {
     mode = 'workspace_read_repeat'
     await page.getByRole('button', { name: '当前聊天项目' }).click()
-    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择允许操作的文件夹' }).click()
     await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
     await page.locator('.composer-editor').fill('连续读取 notes.md')
     await page.getByRole('button', { name: '发送', exact: true }).click()
@@ -600,7 +699,8 @@ async function run() {
       .getByRole('button', { name: '允许本轮读取' }).click()
     const approval = page.getByRole('dialog', { name: '确认文件操作' })
     await approval.waitFor()
-    await approval.getByRole('checkbox').check()
+    await approval.getByRole('button', { name: '允许本次操作' }).click()
+    await approval.waitFor()
     await approval.getByRole('button', { name: '允许本次操作' }).click()
     await done(page)
     const actions = await page.evaluate(() => window.__workspaceActions)
@@ -610,7 +710,7 @@ async function run() {
   }, undefined, 'zhipu', true))
   await check('旧项目读取也先在底部确认', () => fixture(origin, async page => {
     await page.getByRole('button', { name: '当前聊天项目' }).click()
-    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择项目文件夹' }).click()
+    await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '选择允许操作的文件夹' }).click()
     await page.getByRole('dialog', { name: '当前聊天项目' }).getByRole('button', { name: '完成' }).click()
     await page.locator('.composer-editor').fill('检查项目代码')
     await page.getByRole('button', { name: '发送', exact: true }).click()

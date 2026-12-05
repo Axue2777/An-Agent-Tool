@@ -43,6 +43,30 @@ async function main() {
     assert.equal(ready, true, `安装版后端未就绪：${stderr}`)
     const page = await fetch(`http://127.0.0.1:${port}/`)
     assert.match(await page.text(), /Agent 工作台 v0\.1\.4/)
+    // 在临时数据库里核对安装版确实包含记忆接口，不连接任何收费模型。
+    const base = `http://127.0.0.1:${port}`
+    const created = await fetch(`${base}/chat/history`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+    })
+    assert.equal(created.status, 201)
+    const chat = await created.json()
+    const enabled = await fetch(`${base}/chat/history/${chat.id}/memory-settings`, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ isolated_memory_enabled: true, shared_memory_enabled: true }),
+    })
+    assert.equal(enabled.status, 200)
+    const saved = await fetch(`${base}/chat/memories/shared`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ content: '偏好 Vue 项目' }),
+    })
+    assert.equal(saved.status, 201)
+    const memory = await saved.json()
+    const preview = await fetch(`${base}/chat/history/${chat.id}/memory-preview`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query: 'Vue 项目' }),
+    })
+    assert.equal(preview.status, 200)
+    assert.equal((await preview.json()).items[0].id, memory.id)
     console.log('安装版后端健康检查及 v0.1.4 页面通过')
   } finally {
     if (process.platform === 'win32' && child.pid) {

@@ -2,6 +2,7 @@
 import { ref, onMounted, computed, watch, nextTick, onUnmounted } from 'vue'
 import NewChatSetup from './components/NewChatSetup.vue'
 import KnowledgePanel from './components/KnowledgePanel.vue'
+import MemoryPanel from './components/MemoryPanel.vue'
 import ApiSettings from './components/ApiSettings.vue'
 import ThemeSettings from './components/ThemeSettings.vue'
 import { Copy, Check, Square, Download, FolderOpen } from '@lucide/vue'
@@ -12,6 +13,10 @@ import DOMPurify from 'dompurify'
 const input = ref('')
 const showNewChatSetup = ref(false)
 const showKnowledgePanel = ref(false)
+const showMemoryPanel = ref(false)
+const isolatedMemoryEnabled = ref(true)
+const sharedMemoryEnabled = ref(false)
+const pendingMemoryApproval = ref(null)
 const showProjectPanel = ref(false)
 const showPersonaEditor = ref(false)
 const personaDraft = ref('')
@@ -28,13 +33,13 @@ const currentProvider = ref('deepseek')
 const currentModel = ref('deepseek-flash')
 const imageAvailable = ref(false)
 const desktopAvailable = Boolean(window.agentDesktop)
+const permissionMode = ref('manual')
+const permissionModeSaving = ref(false)
 const workspaceFolder = ref('')
 const pendingWorkspaceAction = ref(null)
 const pendingProjectRead = ref(null)
 const pendingPickedFileRead = ref(null)
 const workspaceActionBusy = ref(false)
-const repeatReadApproval = ref(false)
-const approvedReads = new Set()
 const currentProject = ref(null)
 const inputFormat = ref('markdown')
 const outputFormat = ref('markdown')
@@ -460,13 +465,15 @@ async function readWorkspaceFile() {
     const purpose = input.value.trim() || '阅读所选文件并回答后续问题'
     const picked = await window.agentDesktop.pickWorkspaceFile(conversationId.value)
     if (picked.canceled) return false
+    const assessment = await window.agentDesktop.assessPickedWorkspaceFile(
+      conversationId.value, picked.token, purpose)
     const approved = await new Promise(resolve => {
-      pendingPickedFileRead.value = { ...picked, purpose,
+      pendingPickedFileRead.value = { ...picked, purpose, assessment,
         provider: `${currentProvider.value} / ${currentModel.value}`, resolve }
     })
     if (!approved) return false
     const result = await window.agentDesktop.readPickedWorkspaceFile(
-      conversationId.value, picked.token, purpose)
+      conversationId.value, picked.token, purpose, assessment.id, true)
     if (!result.canceled) {
       await refreshFiles()
       if (result.kind === 'image') {
@@ -586,7 +593,7 @@ function toggleChatMenu(id) {
   menuChatId.value = menuChatId.value === id ? null : id
 }
 
-// 历史接口统一检查 HTTP 状态，并解析 FastAPI 返回的错误详情。
+// 所有 JSON 接口统一检查 HTTP 状态，并显示 Go 后端返回的错误详情。
 async function requestJson(url, options = {}) {
   const response = await fetch(url, options)
   const data = await response.json().catch(() => null)
@@ -598,6 +605,28 @@ async function requestJson(url, options = {}) {
   }
   if (data === null) throw new Error('接口未返回 JSON，请检查后端和 Vite 代理')
   return data
+}
+
+// 只把用户在本轮预览后勾选的记忆编号交给后端，内容由后端再次核对。
+function answerMemoryApproval(action) {
+  const pending = pendingMemoryApproval.value
+  if (!pending) return
+  pendingMemoryApproval.value = null
+  if (action === 'cancel') { pending.resolve(null); return }
+  if (action === 'skip') {
+    pending.resolve({ isolated_message_ids: [], shared_memory_ids: [], digests: {} })
+    return
+  }
+  pending.resolve({
+    isolated_message_ids: pending.items.filter(item => item.selected && item.scope === 'isolated').map(item => Number(item.id)),
+    shared_memory_ids: pending.items.filter(item => item.selected && item.scope === 'shared').map(item => item.id),
+    digests: Object.fromEntries(pending.items.filter(item => item.selected).map(item => [`${item.scope}:${item.id}`, item.digest])),
+  })
+}
+
+function applyMemorySettings(settings) {
+  isolatedMemoryEnabled.value = settings.isolated_memory_enabled
+  sharedMemoryEnabled.value = settings.shared_memory_enabled
 }
 
 // 浏览器只保留选中的编号，不再写入完整消息。
@@ -692,6 +721,8 @@ function applyChat(chat) {
   currentAssistantName.value = chat.assistant_name || '助手'
   inputFormat.value = chat.input_format || 'markdown'
   outputFormat.value = chat.output_format || 'markdown'
+  isolatedMemoryEnabled.value = chat.isolated_memory_enabled ?? true
+  sharedMemoryEnabled.value = chat.shared_memory_enabled ?? false
   pendingAttachmentIds.value = []
   fileNotice.value = ''
   refreshFiles(chat.id)
@@ -703,6 +734,7 @@ function applyChat(chat) {
   followLatest.value = true
   menuChatId.value = null
   showKnowledgePanel.value = false
+  showMemoryPanel.value = false
   putSelectedFirst()
   rememberSelectedChat()
 }
@@ -862,7 +894,6 @@ async function stopGeneration() {
   const id = activeTaskId.value
   if (!id || stopping.value) return
   stopping.value = true
-  approvedReads.clear()
 
   try {
     await window.agentDesktop?.cancelWorkspaceTask?.(id)
@@ -878,33 +909,63 @@ async function stopGeneration() {
 }
 
 // 用户逐项确认后，桌面主进程才真正操作工作文件夹；结果返回给正在等待的 Agent。
-function readApprovalKey(item) {
-  return `${item.task_id}:${item.conversation_id}:${item.operation}:${item.arguments.path}:${item.arguments.query || ''}`
-}
-
 // 选中旧项目时，在底部确认本轮快照读取，结果再交回发送流程。
 function answerProjectRead(allow) {
   const request = pendingProjectRead.value
   if (!request) return
   pendingProjectRead.value = null
-  request.resolve(allow)
+  request.resolve({ allow, approved: allow })
 }
 
-async function answerWorkspaceAction(allow) {
+// 权限模式由桌面主进程保存；切换模式不会改变当前已发出的操作评分。
+async function changePermissionMode() {
+  if (!desktopAvailable || permissionModeSaving.value) return
+  permissionModeSaving.value = true
+  try {
+    const saved = await window.agentDesktop.setPermissionMode(permissionMode.value)
+    permissionMode.value = saved.mode
+  } catch (cause) {
+    permissionMode.value = (await window.agentDesktop.getPermissionMode()).mode
+    error.value = `保存权限模式失败：${cause.message}`
+  } finally { permissionModeSaving.value = false }
+}
+
+async function assessPendingWorkspaceAction(item) {
+  if (!item || pendingWorkspaceAction.value?.request_id !== item.request_id) return
+  pendingWorkspaceAction.value.assessing = true
+  pendingWorkspaceAction.value.assessmentError = ''
+  try {
+    const assessment = await window.agentDesktop.assessWorkspaceAction(
+      item.conversation_id, item.arguments, item.task_id)
+    if (pendingWorkspaceAction.value?.request_id !== item.request_id) return
+    pendingWorkspaceAction.value.assessment = assessment
+    progress.value = assessment.requires_approval
+      ? `等待你确认文件操作（风险 ${assessment.score}/10）…`
+      : `AI 已评估为低风险（${assessment.score}/10），正在执行…`
+    if (!assessment.requires_approval) queueMicrotask(() => answerWorkspaceAction(true, true))
+  } catch (cause) {
+    if (pendingWorkspaceAction.value?.request_id === item.request_id) {
+      pendingWorkspaceAction.value.assessmentError = cause.message
+      progress.value = '权限评分失败，请重试或拒绝…'
+    }
+  } finally {
+    if (pendingWorkspaceAction.value?.request_id === item.request_id) {
+      pendingWorkspaceAction.value.assessing = false
+    }
+  }
+}
+
+async function answerWorkspaceAction(allow, automatic = false) {
   const item = pendingWorkspaceAction.value
-  if (!item || workspaceActionBusy.value) return
-  const rememberThisRead = repeatReadApproval.value
+  if (!item || workspaceActionBusy.value || (allow && !item.assessment?.id)) return
   workspaceActionBusy.value = true
   let result = { error: '用户拒绝本次文件操作' }
   try {
     if (allow && !stopping.value && activeTaskId.value === item.task_id) {
       result = await window.agentDesktop.workspaceAction(
         item.conversation_id, item.arguments,
-        `${currentProvider.value} / ${currentModel.value}`, item.task_id)
-      if (!result?.error && rememberThisRead
-          && ['list', 'search', 'read'].includes(item.operation)) {
-        approvedReads.add(readApprovalKey(item))
-      }
+        `${currentProvider.value} / ${currentModel.value}`, item.task_id,
+        item.assessment.id, !automatic)
     }
   } catch (cause) { result = { error: cause.message } }
   try {
@@ -914,13 +975,7 @@ async function answerWorkspaceAction(allow) {
     })
   } catch (cause) { if (!stopping.value) error.value = `文件操作结果回传失败：${cause.message}` }
   if (pendingWorkspaceAction.value?.request_id === item.request_id) pendingWorkspaceAction.value = null
-  repeatReadApproval.value = false
   workspaceActionBusy.value = false
-  const next = pendingWorkspaceAction.value
-  if (next && ['list', 'search', 'read'].includes(next.operation)
-      && approvedReads.has(readApprovalKey(next))) {
-    queueMicrotask(() => answerWorkspaceAction(true))
-  }
 }
 
 // 发送仍走流式接口；消息入库由后端负责，前端不要重复保存。
@@ -941,15 +996,31 @@ async function send({ resume = false } = {}) {
   let projectContext = null
   if (desktopAvailable && currentProject.value) {
     loading.value = true
-    progress.value = '等待你确认读取当前项目…'
-    const approved = await new Promise(resolve => {
-      pendingProjectRead.value = { path: currentProject.value.path,
-        purpose: text.slice(0, 300), resolve }
-    })
-    if (!approved) { loading.value = false; progress.value = ''; return }
+    const purpose = text.slice(0, 300)
+    progress.value = '正在评估读取项目的风险…'
+    let assessment
+    try {
+      assessment = await window.agentDesktop.assessWorkspaceAction(conversationId.value,
+        { operation: 'list', path: '.', purpose }, conversationId.value)
+    } catch (cause) {
+      error.value = `评估项目读取失败：${cause.message}`
+      loading.value = false
+      progress.value = ''
+      return
+    }
+    let decision = { allow: true, approved: false }
+    if (assessment.requires_approval) {
+      progress.value = `等待你确认读取项目（风险 ${assessment.score}/10）…`
+      decision = await new Promise(resolve => {
+        pendingProjectRead.value = { path: currentProject.value.path,
+          purpose, assessment, resolve }
+      })
+    }
+    if (!decision.allow) { loading.value = false; progress.value = ''; return }
     try {
       const snapshot = await window.agentDesktop.readProject(
-        conversationId.value, text.slice(0, 300), `${currentProvider.value} / ${currentModel.value}`)
+        conversationId.value, purpose, `${currentProvider.value} / ${currentModel.value}`,
+        assessment.id, decision.approved)
       if (snapshot.canceled) { loading.value = false; progress.value = ''; return }
       projectContext = { project_name: snapshot.project_name, files: snapshot.files,
         omitted: snapshot.omitted, omitted_count: snapshot.omitted_count,
@@ -959,6 +1030,33 @@ async function send({ resume = false } = {}) {
       }
     } catch (cause) { error.value = `读取项目失败：${cause.message}`; loading.value = false; progress.value = ''; return }
     loading.value = false
+  }
+  let approvedMemories = { isolated_message_ids: [], shared_memory_ids: [], digests: {} }
+  if (isolatedMemoryEnabled.value || sharedMemoryEnabled.value) {
+    loading.value = true
+    progress.value = '正在当前聊天中检索相关记忆…'
+    try {
+      const preview = await requestJson(`/chat/history/${encodeURIComponent(conversationId.value)}/memory-preview`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ query: text.slice(0, 300) }),
+      })
+      if (preview.items.length) {
+        progress.value = '等待你确认本轮使用的记忆…'
+        approvedMemories = await new Promise(resolve => {
+          pendingMemoryApproval.value = {
+            items: preview.items.map(item => ({ ...item, selected: true })),
+            provider: `${currentProvider.value} / ${currentModel.value}`, resolve,
+          }
+        })
+        if (!approvedMemories) return
+      }
+    } catch (cause) {
+      error.value = `检索记忆失败：${cause.message}`
+      return
+    } finally {
+      progress.value = ''
+      loading.value = false
+    }
   }
   // 新问题开始时清除上一轮的临时进度。
   liveToolSteps.value = []
@@ -974,7 +1072,6 @@ async function send({ resume = false } = {}) {
   error.value = ''
   activeTaskId.value = null
   pendingWorkspaceAction.value = null
-  approvedReads.clear()
   // 每轮请求独立，不沿用上一轮的停止状态。
   stopping.value = false
 
@@ -992,6 +1089,7 @@ async function send({ resume = false } = {}) {
         attachment_ids: pendingAttachmentIds.value,
         project_context: projectContext,
         workspace_enabled: desktopAvailable && !!currentProject.value,
+        approved_memories: approvedMemories,
       }),
     })
     if (!response.ok) {
@@ -1031,18 +1129,13 @@ async function send({ resume = false } = {}) {
       }
       if (event.type === 'workspace_request') {
         pendingWorkspaceAction.value = event
-        repeatReadApproval.value = false
-        progress.value = '等待你确认文件操作…'
-        if (['list', 'search', 'read'].includes(event.operation)
-            && approvedReads.has(readApprovalKey(event))) {
-          queueMicrotask(() => answerWorkspaceAction(true))
-        }
+        progress.value = '正在评估文件操作风险…'
+        queueMicrotask(() => assessPendingWorkspaceAction(event))
         return
       }
       // 后端确认已经停止，显示固定回复并清除临时文字。
       if (event.type === 'cancelled') {
         pendingWorkspaceAction.value = null
-        approvedReads.clear()
         messages.value.push({
           role: 'assistant', content: '对话内容被主动停止',
           tool_steps: event.tool_steps || [],
@@ -1088,7 +1181,6 @@ async function send({ resume = false } = {}) {
       if (event.type === 'error') throw new Error(event.message)
       if (event.type === 'done') {
         pendingWorkspaceAction.value = null
-        approvedReads.clear()
         const data = event.data
         finishedData = data
         conversationId.value = data.conversation_id
@@ -1149,7 +1241,6 @@ async function send({ resume = false } = {}) {
     // 成功、失败或取消，都在事件流处理结束后统一收尾。
     activeTaskId.value = null
     pendingWorkspaceAction.value = null
-    approvedReads.clear()
     stopping.value = false
     progress.value = '正在刷新历史…'
 
@@ -1247,6 +1338,8 @@ onMounted(async () => {
   if (desktopAvailable) {
     try { workspaceFolder.value = (await window.agentDesktop.getWorkspace()).folder || '' }
     catch (cause) { error.value = `读取工作文件夹设置失败：${cause.message}` }
+    try { permissionMode.value = (await window.agentDesktop.getPermissionMode()).mode }
+    catch (cause) { error.value = `读取权限模式失败：${cause.message}` }
   }
 })
 
@@ -1330,6 +1423,8 @@ onUnmounted(() => clearTimeout(copyTimer))
         <button type="button" class="assistant-edit" :disabled="loading || !conversationId"
           @click="openPersonaEditor" aria-label="助手设定"
           title="调整当前聊天的助手设定">{{ currentAssistantName }}设定</button>
+        <button type="button" class="assistant-edit" :disabled="loading || !conversationId"
+          @click="showMemoryPanel = true" aria-label="检索记忆" title="管理隔离与通开记忆">记忆</button>
         <!-- 顶部项目入口只管理当前聊天的项目绑定。 -->
         <button v-if="desktopAvailable" type="button" class="assistant-edit"
           :disabled="loading || !conversationId" @click="showProjectPanel = true"
@@ -1358,6 +1453,10 @@ onUnmounted(() => clearTimeout(copyTimer))
         <KnowledgePanel v-if="showKnowledgePanel && conversationId"
           :conversation-id="conversationId" @close="showKnowledgePanel = false"
           @changed="refreshFiles" />
+        <MemoryPanel v-if="showMemoryPanel && conversationId" :key="conversationId"
+          :conversation-id="conversationId" :busy="loading"
+          :isolated-enabled="isolatedMemoryEnabled" :shared-enabled="sharedMemoryEnabled"
+          @close="showMemoryPanel = false" @changed="applyMemorySettings" />
         <!-- 生成期间禁止导出，避免下载到尚未写完的记录。 -->
         <button type="button" class="icon-button export-chat"
           :disabled="loading || exporting || !conversationId || !messages.length"
@@ -1369,12 +1468,21 @@ onUnmounted(() => clearTimeout(copyTimer))
         <div v-if="showProjectPanel" class="persona-backdrop">
           <section class="persona-panel project-picker-panel" role="dialog" aria-modal="true" aria-label="当前聊天项目">
             <h2>当前聊天项目</h2>
-            <p>此处选择只属于当前聊天。Agent 的文件搜索、读取、修改和终端命令以该项目为起点。</p>
+            <p>此处选择只属于当前聊天。可选桌面或其他现有文件夹；Agent 的文件搜索、读取和修改以该文件夹为范围。</p>
             <p>工作文件夹：{{ workspaceFolder || '未设置' }}</p>
             <p>当前项目：{{ currentProject?.path || '未选择' }}</p>
+            <label>Agent 文件权限模式
+              <select v-model="permissionMode" :disabled="loading || permissionModeSaving"
+                @change="changePermissionMode">
+                <option value="manual">手动批准：每项操作都询问</option>
+                <option value="ai">AI 批准：0–6 分自动执行</option>
+              </select>
+            </label>
+            <p>两种模式都会先由 AI 评分。本地规则会提高危险操作的最低分；7–10 分始终需要你确认并显示警告。评分失败按 10 分处理。</p>
+            <p>操作范围仍是当前聊天选中的项目文件夹；终端命令可能访问项目外文件和网络，执行前始终需要确认。</p>
             <div>
               <button type="button" @click="chooseWorkspace">设置工作文件夹</button>
-              <button type="button" :disabled="!workspaceFolder" @click="chooseExistingProject">选择项目文件夹</button>
+              <button type="button" @click="chooseExistingProject">选择允许操作的文件夹</button>
               <button type="button" :disabled="!currentProject" @click="clearCurrentProject">解除绑定</button>
               <button type="button" @click="showProjectPanel = false">完成</button>
             </div>
@@ -1605,10 +1713,30 @@ onUnmounted(() => clearTimeout(copyTimer))
       </div>
 
       <!-- 文件权限请求固定显示在输入框上方，默认只允许一次读取。 -->
+      <section v-if="pendingMemoryApproval" class="workspace-approval-panel"
+        role="dialog" aria-modal="false" aria-label="确认检索记忆">
+        <strong>本轮找到相关记忆，允许发送给聊天模型吗？</strong>
+        <p>接收方：{{ pendingMemoryApproval.provider }}。仅发送下方勾选的片段，本轮有效。</p>
+        <ul class="memory-approval-list">
+          <li v-for="item in pendingMemoryApproval.items" :key="`${item.scope}:${item.id}`">
+            <label><input v-model="item.selected" type="checkbox" />
+              {{ item.scope === 'isolated' ? '当前聊天旧消息' : '通开记忆' }}
+            </label>
+            <p>{{ item.content }}</p>
+          </li>
+        </ul>
+        <div class="workspace-approval-actions">
+          <button type="button" @click="answerMemoryApproval('cancel')">取消发送</button>
+          <button type="button" @click="answerMemoryApproval('skip')">不用记忆继续</button>
+          <button type="button" @click="answerMemoryApproval('allow')">发送勾选记忆</button>
+        </div>
+      </section>
       <section v-if="pendingPickedFileRead" class="workspace-approval-panel"
         role="dialog" aria-modal="false" aria-label="确认读取文件">
         <strong>允许读取这个文件？</strong>
         <p>文件：{{ pendingPickedFileRead.path }}</p>
+        <p>权限风险：{{ pendingPickedFileRead.assessment.score }}/10 · {{ pendingPickedFileRead.assessment.reason }}</p>
+        <p v-if="pendingPickedFileRead.assessment.score >= 7" role="alert">高风险警告：文件内容将发送给当前聊天模型，请核对文件名。</p>
         <p>用途：{{ pendingPickedFileRead.purpose }}</p>
         <p>接收方：{{ pendingPickedFileRead.provider }}</p>
         <div class="workspace-approval-actions">
@@ -1621,6 +1749,8 @@ onUnmounted(() => clearTimeout(copyTimer))
         <strong>Agent 请求读取当前项目</strong>
         <p>位置：{{ pendingProjectRead.path }}</p>
         <p>用途：{{ pendingProjectRead.purpose }}</p>
+        <p>权限风险：{{ pendingProjectRead.assessment.score }}/10 · {{ pendingProjectRead.assessment.reason }}</p>
+        <p v-if="pendingProjectRead.assessment.score >= 7" role="alert">高风险警告：请核对选中的项目目录，再决定是否读取。</p>
         <p>本轮最多读取 40 个文件、100 KB 内容；下轮会重新询问。</p>
         <div class="workspace-approval-actions">
           <button type="button" @click="answerProjectRead(false)">拒绝</button>
@@ -1635,6 +1765,17 @@ onUnmounted(() => clearTimeout(copyTimer))
           : pendingWorkspaceAction.operation === 'run' ? '运行项目'
           : pendingWorkspaceAction.operation === 'terminal' ? '运行终端命令' : '操作文件' }}</strong>
         <p>{{ pendingWorkspaceAction.arguments.purpose }}</p>
+        <p v-if="pendingWorkspaceAction.assessing">正在给本次操作评分…</p>
+        <p v-else-if="pendingWorkspaceAction.assessment">
+          权限风险：{{ pendingWorkspaceAction.assessment.score }}/10 · {{ pendingWorkspaceAction.assessment.reason }}
+        </p>
+        <p v-if="pendingWorkspaceAction.assessment?.score >= 7" role="alert">
+          高风险警告：此操作可能修改、删除或泄露文件，或运行代码。请核对路径和内容后决定。
+        </p>
+        <p v-if="pendingWorkspaceAction.assessmentError" role="alert">
+          评分失败：{{ pendingWorkspaceAction.assessmentError }}
+          <button type="button" @click="assessPendingWorkspaceAction(pendingWorkspaceAction)">重试评分</button>
+        </p>
         <p>位置：{{ currentProject?.path || workspaceFolder }} / {{ pendingWorkspaceAction.arguments.path }}</p>
         <p v-if="pendingWorkspaceAction.operation === 'search'">搜索文字：{{ pendingWorkspaceAction.arguments.query }}</p>
         <p v-if="pendingWorkspaceAction.arguments.destination">目标：{{ pendingWorkspaceAction.arguments.destination }}</p>
@@ -1654,13 +1795,10 @@ onUnmounted(() => clearTimeout(copyTimer))
           <pre>{{ pendingWorkspaceAction.arguments.content }}</pre>
         </details>
         <p v-if="pendingWorkspaceAction.operation === 'delete'">删除会移入工作文件夹的 .agent-trash。</p>
-        <label v-if="['read', 'list', 'search'].includes(pendingWorkspaceAction.operation)" class="workspace-repeat-read">
-          <input v-model="repeatReadApproval" type="checkbox" :disabled="workspaceActionBusy" />
-          本轮持续允许读取同一路径（不勾选则只允许这一次）
-        </label>
         <div class="workspace-approval-actions">
           <button type="button" :disabled="workspaceActionBusy" @click="answerWorkspaceAction(false)">拒绝</button>
-          <button type="button" :disabled="workspaceActionBusy" @click="answerWorkspaceAction(true)">
+          <button type="button" :disabled="workspaceActionBusy || !pendingWorkspaceAction.assessment?.id"
+            @click="answerWorkspaceAction(true)">
             {{ workspaceActionBusy ? '处理中…' : '允许本次操作' }}
           </button>
         </div>

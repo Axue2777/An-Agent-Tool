@@ -18,7 +18,7 @@ function choosePort() {
 }
 
 // 只管理由本控制器创建的进程，不按程序名称批量结束进程。
-function createBackend(executable, onUnexpectedExit) {
+function createBackend(executable, onUnexpectedExit, options = {}) {
   let child = null
   let stopping = false
   let ready = false
@@ -54,7 +54,10 @@ function createBackend(executable, onUnexpectedExit) {
     const port = await choosePort()
     if (stopping) throw new Error('启动已取消。')
     const address = `http://127.0.0.1:${port}`
-    child = spawn(executable, ['--port', String(port)], {
+    const args = ['--port', String(port)]
+    if (options.dataDir) args.push('--data-dir', options.dataDir)
+    if (options.staticDir) args.push('--static-dir', options.staticDir)
+    child = spawn(executable, args, {
       cwd: dirname(executable), windowsHide: true, stdio: 'inherit',
     })
     child.once('error', error => { failed = error })

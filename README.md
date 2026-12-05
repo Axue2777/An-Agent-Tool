@@ -1,6 +1,6 @@
 # Agent 工作台 v0.1.4
 
-一个以学习和本地使用为目标的 Agent 项目。Vue 3 提供页面，FastAPI 提供本地接口，Electron 将前后端打包为 Windows 桌面程序。聊天可切换 DeepSeek、千问、智谱、OpenAI、Gemini，或填写其他 OpenAI 兼容接口；联网搜索使用单独配置的智谱密钥，可以与任意聊天模型组合。
+一个以学习和本地使用为目标的 Agent 项目。Vue 3 提供页面，Go 提供本地接口，Electron 将前后端打包为 Windows 桌面程序。聊天可切换 DeepSeek、千问、智谱、OpenAI、Gemini，或填写其他 OpenAI 兼容接口；联网搜索使用单独配置的智谱密钥，可以与任意聊天模型组合。
 
 支持在聊天中搜索公开资料、读取你选中的本机文件，并生成 Markdown、Word、Excel、PDF、PPTX、代码及图片。模型回复和工具进度通过事件流显示，聊天过程另存为 Markdown 日志。
 
@@ -11,6 +11,7 @@
 - SQLite 保存会话和消息；刷新后恢复上次选中的会话及未发送草稿。
 - 多轮工具执行与可展开的执行记录。
 - 新建聊天时自定义标题和 AI 角色；每个聊天有独立资料库。
+- 检索式记忆：隔离记忆只从当前聊天旧消息中查找；通开记忆由用户手动添加，并按聊天开启。命中内容须在发送前逐项确认。
 - 每个聊天可随时重新编辑助手角色和语气；顶部展示当前及已使用的模型。
 - 每个聊天独立绑定一个代码项目；顶部「项目」可选择、查看或解除绑定，未绑定时 Agent 不会主动读改项目文件。
 - 项目内可按关键词搜索代码并返回文件与行号；安装依赖等 PowerShell 命令逐条展示、确认后执行。
@@ -43,9 +44,9 @@
 
 ```text
 Vue 页面
-  → FastAPI /chat/stream
+  → Go /chat/stream
   → 当前选定的聊天模型：回答或提出工具请求
-  → Python：按权限搜索、查询资料库、读取附件、保存报告
+  → Go：按权限搜索、查询资料库、读取附件、保存报告
   → 聊天模型：根据工具结果继续行动或回答
   → SSE：向网页发送工具状态和文字片段
 
@@ -57,24 +58,9 @@ records/：保存 Markdown 日志、附件与报告
 
 ```text
 .
-├── main.py                 # FastAPI 接口、模型配置及任务处理
-├── api_settings.py         # 软件内 API 设置和 Windows 凭据保存
-├── agent_tools.py          # 工具注册与多轮 Agent 循环
-├── knowledge_store.py      # 每个聊天独立的资料库和库存数据
-├── knowledge_tools.py      # 资料检索和库存查询工具定义
-├── model_stream.py         # 模型流式响应与工具参数拼接
-├── search_tools.py         # 智谱独立搜索 API
-├── file_tools.py           # 当前会话附件的分段读取
-├── report_tools.py         # Markdown 报告生成
-├── creative_tools.py       # 识图、智谱生图和 PPTX 生成
-├── output_tools.py         # Word、Excel、PDF、文本及代码文件生成
-├── document_parser.py      # 文本、PDF、Word、图片解析入口
-├── ocr_utils.py            # 图片和 PDF 页面的 OCR
-├── chat_records.py         # Markdown 日志追加
-├── database.py             # SQLite 初始化、写入与查询
-├── dev.py                  # 一键启动开发版或已构建页面
-├── api_server.py           # 后端打包入口
-├── agent-backend.spec      # PyInstaller 配置
+├── backend-go/             # Go 本地接口、Agent、数据库与文件生成
+├── scripts/dev.cjs         # 开发环境一键启动
+├── scripts/build-backend.cjs # 编译 Go 后端
 ├── electron/               # 桌面程序入口与后端进程管理
 │   ├── preload.cjs          # 只暴露另存和复制两个桌面操作
 │   └── local-files.cjs      # 限制成果地址和文件名
@@ -83,7 +69,7 @@ records/：保存 Markdown 日志、附件与报告
 │   ├── src/chat_stream.js  # 浏览器事件流读取
 │   └── vite.config.js      # 开发时转发 /chat 请求
 ├── package.json            # Electron 及桌面打包命令
-├── pyproject.toml          # Python 项目信息和固定版本的后端依赖
+├── backend-go/go.mod       # Go 后端依赖
 ├── .env.example            # 不含真实密钥的配置模板
 ├── GITHUB_UPLOAD.md        # 首次上传 GitHub 的操作说明
 ├── agent.db                # 运行后生成，不提交
@@ -92,7 +78,7 @@ records/：保存 Markdown 日志、附件与报告
 
 ## 环境要求
 
-- Python 3.11 或更新的兼容版本，Windows 建议使用 64 位环境。
+- Go 1.26 或更新版本，用于开发和构建；安装版无需另装 Go。
 - Node.js 22.12 或更新的兼容版本，配套 npm。
 - 至少一个所选服务商的有效 API 密钥；智谱联网搜索还需要对应接口权限和额度。
 - OCR 需要独立安装 Tesseract 及简体中文、英文语言数据。
@@ -104,24 +90,22 @@ records/：保存 Markdown 日志、附件与报告
 ### 1. 安装依赖
 
 ```powershell
-# 确认当前 Python 版本至少为 3.11。
-python --version
-uv sync --locked
+go version
 npm.cmd ci
 npm.cmd ci --prefix fronted
 ```
 
-`uv sync --locked` 使用 `pyproject.toml` 和 `uv.lock` 建立 `.venv`；如果尚未安装 uv，先安装 uv。浏览器自动检查还需要在 `tests` 目录安装其单独的 npm 依赖。
+浏览器自动检查还需要在 `tests` 目录安装其单独的 npm 依赖。
 
 ### 2. 启动开发版
 
 在项目根目录运行：
 
 ```powershell
-.\.venv\Scripts\python.exe dev.py
+npm.cmd run dev
 ```
 
-按终端显示的前端地址打开页面。`dev.py` 自动选择空闲端口并启动 FastAPI 与 Vite；按 `Ctrl+C` 停止。
+按终端显示的前端地址打开页面。启动脚本自动选择空闲端口并启动 Go 与 Vite；按 `Ctrl+C` 停止。需要桌面窗口可运行 `npm.cmd run dev:desktop`。
 
 页面右上角打开「API 设置」，选择服务商，填写模型编号和相应密钥并保存。切换服务商时，各自的模型编号和密钥会保留。千问的 Base URL 须与 API Key 所属地域一致；其他兼容服务可选「自定义 OpenAI 兼容接口」并填写可信任的 HTTPS Base URL。勾选联网搜索并配置智谱标准 API 密钥后，DeepSeek 等聊天模型也可调用智谱搜索接口；聊天和搜索分别计费。密钥保存在 Windows 凭据管理器；旧 `.env` 仅在未保存过软件设置时作为兼容来源。密钥不放入 Git 仓库。
 
@@ -129,13 +113,13 @@ npm.cmd ci --prefix fronted
 
 ### 3. 配置 OCR（需要识别图片时）
 
-安装 [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html)，并安装 chi_sim、eng 语言数据。目前 ocr_utils.py 使用这个 Windows 路径：
+安装 [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html)，并安装 chi_sim、eng 语言数据。Go 后端会先查找 PATH，再查找这个 Windows 路径：
 
 ```text
 C:\Program Files\Tesseract-OCR\tesseract.exe
 ```
 
-安装在其他位置时，需要调整 ocr_utils.py 的配置。
+安装在其他位置时，请把 Tesseract 所在目录加入 PATH。
 
 ```powershell
 # 检查识别程序和语言数据。
@@ -149,13 +133,15 @@ C:\Program Files\Tesseract-OCR\tesseract.exe
 npm.cmd run pack:desktop
 ```
 
-运行 `release\win-unpacked\AgentWorkspace.exe` 验证。需要安装包时执行 `npm.cmd run dist:desktop`，输出在 `release/`。这两个命令都会依次重建 Vue 页面、Python 后端，再打包桌面程序，避免把旧页面带进新安装包。桌面版将聊天数据保存在 `%LOCALAPPDATA%\AgentWorkspace`。
+运行 `release\win-unpacked\AgentWorkspace.exe` 验证。需要安装包时执行 `npm.cmd run dist:desktop`，输出在 `release/`。这两个命令都会依次重建 Vue 页面、Go 后端，再打包桌面程序。桌面版将聊天数据保存在 `%LOCALAPPDATA%\AgentWorkspace`。
 
-也可执行 `.\.venv\Scripts\python.exe dev.py --built`，由同一个本地后端提供已构建的页面与接口。
+也可执行 `npm.cmd run build:frontend` 后运行 `npm.cmd run dev:built`，由 Go 服务同时提供已构建的页面与接口。
 
 ## 使用示例
 
 新建聊天时可填写名称、助手名字、角色与个性；创建后也能在顶部修改助手名字和设定。选择本机文件后会先询问是否允许读取。库存 CSV 表头为 `product_name,stock`，例如 `机械键盘,12`；库存只属于上传它的聊天，不能当作实时商家库存。普通“上传资料”按钮用于当前聊天附件，与资料库分开。
+
+顶部「记忆」可管理两种检索范围。隔离式默认开启，只检索本聊天中超过最近 21 条即时上下文的旧消息；通开式默认关闭，只使用你手动保存的通开条目，不会自动搬运其他聊天内容。发送问题时，若找到相关片段，页面会列出片段和当前模型，你可勾选、跳过或取消；后端还会核对片段内容是否与预览一致。检索使用本地关键词匹配，换一种说法可能找不到；删除聊天会删除对应的隔离记忆来源，通开条目须在「记忆」里单独删除。
 
 - 普通聊天：“请解释 Vue 的响应式。”
 - 搜索：“联网搜索 Vue 官方 computed 文档，并附来源链接。”
@@ -193,6 +179,11 @@ npm.cmd run pack:desktop
 | GET | /chat/history/{conversation_id} | 查询某个会话的已保存消息 |
 | POST | /chat/history | 创建聊天，可附自定义标题和角色 |
 | PATCH | /chat/history/{conversation_id}/assistant | 修改当前聊天的助手设定 |
+| PATCH | /chat/history/{conversation_id}/memory-settings | 设置当前聊天的两种记忆开关 |
+| POST | /chat/history/{conversation_id}/memory-preview | 在本机预览本轮相关记忆，不发送给模型 |
+| GET | /chat/history/{conversation_id}/memories | 搜索当前聊天的历史内容 |
+| GET/POST | /chat/memories/shared | 列出或新增通开记忆 |
+| PATCH/DELETE | /chat/memories/shared/{memory_id} | 编辑或删除通开记忆 |
 | GET | /chat/history/{conversation_id}/files | 查看附件和资料库文件 |
 | DELETE | /chat/history/{conversation_id}/attachments/{file_id} | 删除当前聊天的附件 |
 | POST | /chat/history/{conversation_id}/analyze-image | 显式识别选中的上传图片 |
@@ -221,6 +212,19 @@ agent.db                       # SQLite 会话与消息
 
 源码运行时数据位于项目目录；安装版数据位于 `%LOCALAPPDATA%\AgentWorkspace`。旧 localStorage 和 Markdown 不会自动迁移。数据库与 Markdown 尚无跨存储事务，异常时两者可能不一致。
 
+## Agent 文件权限模式
+
+在聊天右上角打开「当前聊天项目」，可为该聊天选择电脑上的任意现有文件夹，并设置文件权限模式。模式保存在桌面端，重新打开后继续生效。
+
+| 模式 | 执行规则 |
+| --- | --- |
+| 手动批准（默认） | Agent 每项文件或终端操作都先评分，再在聊天框底部询问。 |
+| AI 批准 | 评分 0–6 分自动执行；7–10 分显示警告并等待你确认。 |
+
+评分使用当前聊天模型的 API，可能产生少量调用费用。评分请求只发送操作类别和固定风险标签，不发送真实路径、命令、文件内容或用途。本地规则会提高删除、移动、覆盖、运行命令、敏感路径的最低分；AI 无法降低该最低分。模型不可用或评分格式异常时按 10 分处理。恰好 7 分也需要确认。
+
+Agent 的文件读写范围是该聊天选择的文件夹；桌面或工作文件夹以外的目录始终要求本人确认。终端命令以当前 Windows 用户身份运行，可能访问项目之外，因此始终要求确认。你从系统选择器手动选中的单个文件也会评分，并始终由你确认后读取。不同聊天的目录选择相互独立。
+
 ## 当前限制与待完成事项
 
 - 本项目用于本地单用户学习，尚无登录、多用户隔离或面向公网的权限控制；桌面版只监听本机地址。
@@ -235,7 +239,7 @@ agent.db                       # SQLite 会话与消息
 - 深度思考开关目前仅适用于 DeepSeek；其他聊天服务是否返回思考过程取决于其模型接口。PPT 当前采用文字与要点模板，复杂图表仍需手工排版。
 - 识图会将用户确认选择的原图发送给智谱；本地 OCR 不需要上传图片到第三方。智谱生图与识图需要相应额度和模型权限。
 - 自定义接口须支持 OpenAI Chat Completions 的流式输出和函数调用；不同服务商的模型能力并不完全相同，可先使用「测试聊天」验证连接，再在聊天里验证工具调用。
-- 「读取本机文件」按钮可手动选择电脑上任意位置的不超过 10 MB 的普通文件；聊天框底部会显示完整路径、用途和接收方，允许后才读取并解析。Agent 自行提出的文件读改限于当前聊天绑定的项目，逐项等待确认。读取到的文字会随聊天请求发送给当前模型服务；图片的视觉识别仍需单独确认。
+- 「读取本机文件」按钮可手动选择电脑上任意位置的不超过 10 MB 的普通文件；聊天框底部会显示评分、完整路径、用途和接收方，允许后才读取并解析。Agent 自行提出的文件读改限于当前聊天绑定的目录，按权限模式执行。读取到的文字会随聊天请求发送给当前模型服务；图片的视觉识别仍需单独确认。
 - 桌面版的复制和另存操作都由系统窗口选择具体位置；网页模式仍使用浏览器下载。生成的 Word、Excel、PDF 与 PPT 使用基础模板，复杂排版和公式可能需要后续人工调整。
 
 ## 常见问题
@@ -247,7 +251,7 @@ agent.db                       # SQLite 会话与消息
 | 搜索 HTTP 401 | 检查智谱密钥是否有效、是否保存，重新加载配置 |
 | HTTP 422 | 查看请求字段和 UUID 是否符合接口定义 |
 | “任务失败，请查看后端终端” | 安装版点击「后台日志」查看 `backend.log`；开发版查看 VS Code 终端。事件流的 HTTP 200 不代表任务最终成功 |
-| No module named ... | 使用 .venv 中的解释器安装缺少的依赖 |
+| Go 依赖下载失败 | 检查 Go 环境和网络，然后在 `backend-go` 目录运行 `go mod download` |
 | OCR 找不到程序或语言 | 检查 Tesseract 路径和 chi_sim、eng 数据 |
 | 新环境前端缺少依赖 | 在根目录执行 `npm.cmd ci` 与 `npm.cmd ci --prefix fronted` |
 
@@ -260,7 +264,13 @@ agent.db                       # SQLite 会话与消息
 本地完整检查命令：
 
 ~~~powershell
-.\.venv\Scripts\python.exe tests\run_checks.py --browser
+npm.cmd run build:frontend
+Push-Location backend-go
+$env:GOMAXPROCS = '2'
+go test -p 1 ./...
+go vet -p 1 ./...
+Pop-Location
+node tests/browser_checks.cjs # 在项目根目录运行
 ~~~
 
 测试使用模拟模型、搜索和临时数据库，不需要真实 API 密钥。
@@ -275,7 +285,7 @@ GitHub 配置位于 .github/workflows/checks.yml，推送或合并请求后自�
 ## 参考
 
 - [Vue](https://cn.vuejs.org/)
-- [FastAPI](https://fastapi.tiangolo.com/)
+- [Go](https://go.dev/)
 - [DeepSeek API](https://api-docs.deepseek.com/zh-cn/)
 - [千问 OpenAI 兼容接口](https://help.aliyun.com/zh/model-studio/compatibility-of-openai-with-dashscope)
 - [OpenAI Chat API](https://developers.openai.com/api/reference/resources/chat)

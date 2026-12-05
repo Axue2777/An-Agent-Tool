@@ -774,6 +774,9 @@ button svg {
   overflow-wrap: anywhere; background: #f7f5ff; border-radius: 9px;
 }
 .workspace-approval-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.memory-approval-list { max-height: 24vh; overflow: auto; padding: 0; list-style: none; }
+.memory-approval-list li { border-top: 1px solid var(--border); padding: 7px 0; }
+.memory-approval-list p { white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace-repeat-read { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
 .workspace-used-files { margin-top: 8px; }
 .workspace-used-files ul { margin: 6px 0; padding-left: 18px; }

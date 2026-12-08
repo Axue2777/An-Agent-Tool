@@ -1,7 +1,7 @@
 // 本地规则为权限评分设下限；模型只能提高分数，不能放宽危险操作。
 const floors = Object.freeze({
   list: 2, search: 3, read: 3, mkdir: 4, write: 6, copy: 6,
-  move: 8, delete: 9, save_artifact: 6, run: 8, terminal: 9,
+  move: 9, delete: 9, save_artifact: 6, run: 9, terminal: 9,
 })
 
 const sensitive = /(^|[\\/])(?:\.env(?:\..*)?|id_rsa|id_ed25519|credentials|secrets?|tokens?|private.?key|\.ssh|\.aws)(?:$|[\\/])/i
@@ -50,7 +50,9 @@ function finalRating(classified, modelRating) {
 }
 
 function needsApproval(mode, score) {
-  return mode !== 'ai' || score >= 7
+  if (mode === 'auto') return score >= 9
+  if (mode === 'ai') return score >= 7
+  return true
 }
 
 module.exports = { classifyAction, finalRating, needsApproval }

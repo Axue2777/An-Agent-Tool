@@ -4,7 +4,7 @@ const { createHash, randomUUID } = require('node:crypto')
 const { validPart, validChangeManifest } = require('./project-files.cjs')
 
 const IGNORED = new Set(['.git', '.venv', 'venv', 'node_modules', 'dist', 'build',
-  '.next', '.nuxt', '__pycache__', '.idea', '.vscode', 'coverage'])
+  'release', 'records', '.agent-trash', '.next', '.nuxt', '__pycache__', '.idea', '.vscode', 'coverage'])
 const TEXT_EXT = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|vue|html|css|scss|json|md|txt|yaml|yml|toml|sql|sh)$/i
 const TEXT_NAME = /^(?:Dockerfile|Makefile|\.gitignore|\.env\.example)$/i
 
@@ -13,12 +13,22 @@ function digest(content) {
 }
 
 // 遍历时跳过依赖、构建物、密钥和符号链接；每次读取前仍需由主进程征得同意。
-async function listProjectPaths(folder) {
+async function scanProjectPaths(folder) {
   const found = []
+  let visited = 0
+  let scanTruncated = false
+  let unreadable = 0
   async function visit(directory, prefix = '') {
-    if (found.length >= 250) return
-    for (const entry of await readdir(directory, { withFileTypes: true })) {
-      if (found.length >= 250) break
+    if (visited >= 30000 || found.length >= 15000) { scanTruncated = true; return }
+    let entries
+    try { entries = await readdir(directory, { withFileTypes: true }) }
+    catch (error) {
+      if (prefix && ['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) { unreadable++; return }
+      throw error
+    }
+    for (const entry of entries) {
+      if (visited >= 30000 || found.length >= 15000) { scanTruncated = true; break }
+      visited++
       if (!validPart(entry.name) || IGNORED.has(entry.name.toLowerCase())) continue
       const path = prefix ? `${prefix}/${entry.name}` : entry.name
       if (path.length > 240 || entry.isSymbolicLink()) continue
@@ -29,31 +39,80 @@ async function listProjectPaths(folder) {
   }
   await visit(folder)
   found.sort((a, b) => a.localeCompare(b))
-  return found
+  return { found, scan_truncated: scanTruncated, unreadable_count: unreadable }
 }
 
-async function snapshotProject(folder, { maxFiles = 40, maxBytes = 100000, focus = '' } = {}) {
-  const found = await listProjectPaths(folder)
+async function listProjectPaths(folder) { return (await scanProjectPaths(folder)).found }
+
+async function snapshotProject(folder, { maxFiles = 120, maxBytes = 240000,
+  maxJSONBytes = 650000, focus = '' } = {}) {
+  const scan = await scanProjectPaths(folder)
+  const found = scan.found
+  // 先给模型一份小型项目地图，帮助它理解入口、技术栈和可执行检查。
+  const overview = {
+    file_tree: [],
+    directories: [...new Set(found.flatMap(path => {
+      const parts = path.split('/')
+      return parts.slice(0, -1).map((_, index) => parts.slice(0, index + 1).join('/'))
+    }))].slice(0, 100),
+    has_go: found.includes('go.mod'),
+    has_node: found.includes('package.json'),
+    has_python: found.some(path => path.endsWith('.py')),
+    readme: '',
+  }
+  const readmeName = found.find(path => /^readme\.md$/i.test(path))
+  if (readmeName) {
+    try {
+      const readmePath = await safeProjectPath(folder, readmeName)
+      const info = await lstat(readmePath)
+      if (info.isFile() && !info.isSymbolicLink() && info.size <= 100000) {
+        overview.readme = (await readFile(readmePath, 'utf8')).slice(0, 8000)
+      }
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) throw error
+      scan.unreadable_count++
+    }
+  }
   // 用户在问题中点名文件时优先读取，便于在较大的现有项目中定位目标。
-  const terms = String(focus).toLowerCase().match(/[a-z0-9_./-]{3,}/g) || []
+  const terms = String(focus).toLowerCase().match(/[\p{L}\p{N}_./-]{2,}/gu) || []
   found.sort((a, b) => {
     const score = path => terms.reduce((count, term) =>
       count + (path.toLowerCase().includes(term) ? term.length : 0), 0)
     return score(b) - score(a) || a.localeCompare(b)
   })
+  // 先列出本轮问题匹配的文件，再列目录；深层文件不再被前 250 个文件截断。
+  overview.file_tree = found.slice(0, 120)
   const files = [], omitted = []
+  let omittedCount = 0
+  const markOmitted = path => { omittedCount++; if (omitted.length < 50) omitted.push(path) }
   let bytes = 0
+  let jsonBytes = 0
   for (const path of found) {
-    const full = await safeProjectPath(folder, path)
-    const info = await lstat(full)
-    if (!info.isFile() || info.size > 100000 || files.length >= maxFiles
-        || bytes + info.size > maxBytes) { omitted.push(path); continue }
-    const content = await readFile(full, 'utf8')
-    bytes += Buffer.byteLength(content)
-    files.push({ path, content, sha256: digest(content) })
+    if (files.length >= maxFiles || bytes >= maxBytes) { markOmitted(path); continue }
+    try {
+      const full = await safeProjectPath(folder, path)
+      const info = await lstat(full)
+      if (!info.isFile() || info.size > 150000 || bytes + info.size > maxBytes) {
+        markOmitted(path); continue
+      }
+      const content = await readFile(full, 'utf8')
+      const length = Buffer.byteLength(content)
+      if (bytes + length > maxBytes) { markOmitted(path); continue }
+      const file = { path, content, sha256: digest(content) }
+      const encoded = Buffer.byteLength(JSON.stringify(file))
+      if (jsonBytes + encoded > maxJSONBytes) { markOmitted(path); continue }
+      bytes += length
+      jsonBytes += encoded
+      files.push(file)
+    } catch (error) {
+      if (!['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) throw error
+      scan.unreadable_count++
+      markOmitted(path)
+    }
   }
-  return { project_name: basename(folder), files, omitted: omitted.slice(0, 50),
-    omitted_count: omitted.length, total_files: found.length }
+  return { project_name: basename(folder), overview, files, omitted,
+    omitted_count: omittedCount, total_files: found.length,
+    scan_truncated: scan.scan_truncated, unreadable_count: scan.unreadable_count }
 }
 
 async function safeProjectPath(folder, relativePath) {
@@ -75,8 +134,8 @@ async function safeProjectPath(folder, relativePath) {
   return full
 }
 
-async function previewChanges(folder, manifest) {
-  if (!validChangeManifest(manifest) || manifest.project_name !== basename(folder)) {
+async function previewChanges(folder, manifest, limits) {
+  if (!validChangeManifest(manifest, limits) || manifest.project_name !== basename(folder)) {
     throw new Error('项目改动清单与当前项目不一致')
   }
   const preview = []
@@ -107,8 +166,8 @@ function checkpointFolder(userData, chatId) {
 }
 
 // 写入前保存原文与新文件校验值；恢复时若用户已手动修改，拒绝覆盖。
-async function applyChanges(folder, manifest, userData, chatId) {
-  const preview = await previewChanges(folder, manifest)
+async function applyChanges(folder, manifest, userData, chatId, limits) {
+  const preview = await previewChanges(folder, manifest, limits)
   const checkpointId = randomUUID()
   const checkpointPath = join(checkpointFolder(userData, chatId), `${checkpointId}.json`)
   await mkdir(dirname(checkpointPath), { recursive: true })

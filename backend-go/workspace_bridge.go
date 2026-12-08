@@ -69,7 +69,10 @@ func checkedWorkspaceArgs(args map[string]json.RawMessage) (string, error) {
 		}
 		raw, ok := args["expected_sha256"]
 		if !ok {
-			return "", errors.New("写入需要原文件校验值，新文件填 null")
+			// 新建文件可省略校验值，桌面端仍只会在目标不存在时写入。
+			// 覆盖已有文件必须提供与原文匹配的哈希，不能静默覆盖。
+			raw = json.RawMessage("null")
+			args["expected_sha256"] = raw
 		}
 		if string(raw) != "null" {
 			var hash string

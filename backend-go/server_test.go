@@ -109,4 +109,14 @@ func TestOldDatabaseMigrationKeepsMessages(t *testing.T) {
 	if chat.Title != "旧聊天" || len(chat.Messages) != 1 || chat.Messages[0].Content != "原来的问题" {
 		t.Fatalf("迁移丢失聊天：%+v", chat)
 	}
+	if !chat.IsolatedMemoryEnabled || chat.SharedMemoryEnabled {
+		t.Fatalf("旧聊天记忆开关默认值错误：%+v", chat)
+	}
+	// 老版本数据库升级后，应立即具有新版本所需的任务、技能和记忆表。
+	for _, table := range []string{"memory_index", "memory_index_state", "shared_memories", "dev_tasks", "dev_events", "agent_skills", "chat_skills"} {
+		var name string
+		if err := store.db.QueryRow("SELECT name FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&name); err != nil || name != table {
+			t.Fatalf("升级后缺少 %s：%v", table, err)
+		}
+	}
 }

@@ -1,6 +1,11 @@
 appId: com.agentworkspace.desktop
 productName: AgentWorkspace
 asar: true
+# 安装包使用最高压缩级别；只保留应用所需的中英文 Chromium 界面语言。
+compression: maximum
+electronLanguages:
+  - en-US
+  - zh-CN
 
 # 桌面安装包统一携带 Go 后端和构建好的 Vue 页面。
 directories:
@@ -24,6 +29,11 @@ extraResources:
     to: "frontend"
     filter:
       - "**/*"
+      # Vite 会复制 public 下的素材；这四个文件未被正式页面引用。
+      - "!agent-workspace-logo.png"
+      - "!agent-workspace-logo.ico"
+      - "!favicon.svg"
+      - "!icons.svg"
 
 win:
   # 原创多尺寸图标同时用于程序、快捷方式和安装包。
@@ -31,6 +41,8 @@ win:
   target: nsis
 
 nsis:
+  # 当前没有自动更新器；关闭差分更新包可用整体压缩，进一步减小安装包。
+  differentialPackage: false
   # 使用安装向导，并允许选择安装目录。
   oneClick: false
   perMachine: false

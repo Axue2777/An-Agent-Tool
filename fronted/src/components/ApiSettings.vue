@@ -1,6 +1,6 @@
 <script setup>
 import { computed, onMounted, reactive, ref } from 'vue'
-import { Settings2, X, Save, PlugZap } from '@lucide/vue'
+import { X, Save, PlugZap } from '@lucide/vue'
 
 const props = defineProps({ busy: Boolean })
 const emit = defineEmits(['updated'])
@@ -152,8 +152,8 @@ onMounted(async () => {
 </script>
 
 <template>
-  <button type="button" class="api-open" title="API 设置" aria-label="API 设置"
-    :disabled="busy || working" @click="open"><Settings2 :size="18" /></button>
+  <button type="button" class="assistant-edit api-open" title="API 设置" aria-label="API 设置"
+    :disabled="busy || working" @click="open">API 设置</button>
   <dialog ref="panel" class="api-dialog" aria-labelledby="api-heading"
     @close="wipeInputs" @cancel="working && $event.preventDefault()">
     <form @submit.prevent="save">
@@ -223,7 +223,8 @@ onMounted(async () => {
 </template>
 
 <style scoped>
-.api-open, .api-icon { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: 0 0 36px; padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
+.api-open { cursor: pointer; }
+.api-icon { display: inline-flex; align-items: center; justify-content: center; width: 36px; height: 36px; flex: 0 0 36px; padding: 0; border: 0; border-radius: 12px; background: transparent; color: inherit; cursor: pointer; }
 .api-open:hover, .api-icon:hover { background: #eae4ff; color: #574599; }
 .api-dialog { box-sizing: border-box; width: 560px; max-width: calc(100% - 24px); max-height: calc(100dvh - 32px); margin: auto; padding: 20px; overflow: auto; border: 1px solid #c8b9ed; border-radius: 20px; background: #fffdfb; color: #354063; font-size: 14px; letter-spacing: 0; box-shadow: 0 20px 60px rgb(40 33 80 / 20%); }
 .api-dialog::backdrop { background: rgb(0 0 0 / 40%); }

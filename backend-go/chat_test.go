@@ -110,3 +110,24 @@ func TestChatCancelSavesFixedStopReply(t *testing.T) {
 		t.Fatalf("stop record: %v %+v", err, chat)
 	}
 }
+
+func TestLargeProjectSnapshotFitsChatRequestButOversizedBodyIsRejected(t *testing.T) {
+	model := &fakeModel{called: make(chan struct{})}
+	server, cleanup := readyChatServer(t, model)
+	defer cleanup()
+	snapshot := map[string]any{"project_name": "demo", "files": []map[string]string{
+		{"path": "src/large.txt", "content": strings.Repeat("项目内容\n", 25000)},
+	}}
+	body, err := json.Marshal(map[string]any{"messages": []map[string]string{{"role": "user", "content": "你好"}},
+		"web_search": false, "project_context": snapshot})
+	if err != nil || len(body) <= 65536 {
+		t.Fatal("测试请求未超过旧上限", err, len(body))
+	}
+	if response := call(t, server.routes(), "POST", "/chat", string(body)); response.Code != 200 {
+		t.Fatalf("大项目快照不应被通用 JSON 限制拒绝：%d %s", response.Code, response.Body)
+	}
+	tooLarge := `{"messages":[{"role":"user","content":"你好"}],"project_context":"` + strings.Repeat("x", 1_000_001) + `"}`
+	if response := call(t, server.routes(), "POST", "/chat", tooLarge); response.Code != 422 {
+		t.Fatalf("超过聊天请求上限应拒绝：%d", response.Code)
+	}
+}

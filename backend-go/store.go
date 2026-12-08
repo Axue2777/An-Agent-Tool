@@ -73,13 +73,22 @@ func (s *Store) migrate() error {
 		"CREATE TABLE IF NOT EXISTS conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS messages (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, role TEXT NOT NULL CHECK(role IN ('user','assistant')), content TEXT NOT NULL, tool_steps_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id))",
 		"CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages(conversation_id,id)",
-		// 通开记忆由用户明确写入，不从其他聊天自动复制内容。
-		"CREATE TABLE IF NOT EXISTS shared_memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS attachments (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, filename TEXT NOT NULL, kind TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)",
 		"CREATE TABLE IF NOT EXISTS knowledge_files (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, filename TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('document','inventory')), created_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)",
 		"CREATE TABLE IF NOT EXISTS knowledge_chunks (id INTEGER PRIMARY KEY AUTOINCREMENT, file_id TEXT NOT NULL, chunk_index INTEGER NOT NULL, content TEXT NOT NULL, FOREIGN KEY(file_id) REFERENCES knowledge_files(id) ON DELETE CASCADE)",
 		"CREATE INDEX IF NOT EXISTS idx_knowledge_chat ON knowledge_files(conversation_id)",
 		"CREATE TABLE IF NOT EXISTS inventory_items (conversation_id TEXT NOT NULL, product_name TEXT NOT NULL, stock INTEGER NOT NULL CHECK(stock>=0), file_id TEXT NOT NULL, PRIMARY KEY(conversation_id,product_name), FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE, FOREIGN KEY(file_id) REFERENCES knowledge_files(id) ON DELETE CASCADE)",
+		// 记忆目录只保存关键词和消息编号；原文仍留在当前聊天的 messages 表。
+		"CREATE TABLE IF NOT EXISTS memory_index (conversation_id TEXT NOT NULL, message_id INTEGER NOT NULL, term TEXT NOT NULL, PRIMARY KEY(message_id,term), FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE)",
+		"CREATE INDEX IF NOT EXISTS idx_memory_index_chat_term ON memory_index(conversation_id,term)",
+		"CREATE TABLE IF NOT EXISTS memory_index_state (id INTEGER PRIMARY KEY CHECK(id=1), last_message_id INTEGER NOT NULL DEFAULT 0)",
+		"CREATE TABLE IF NOT EXISTS shared_memories (id TEXT PRIMARY KEY, content TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+		// 开发任务和技能均按聊天关联，避免不同聊天误用项目上下文。
+		"CREATE TABLE IF NOT EXISTS dev_tasks (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, goal TEXT NOT NULL, status TEXT NOT NULL, steps_json TEXT NOT NULL DEFAULT '[]', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)",
+		"CREATE INDEX IF NOT EXISTS idx_dev_tasks_chat ON dev_tasks(conversation_id,updated_at)",
+		"CREATE TABLE IF NOT EXISTS dev_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, FOREIGN KEY(task_id) REFERENCES dev_tasks(id) ON DELETE CASCADE)",
+		"CREATE TABLE IF NOT EXISTS agent_skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
+		"CREATE TABLE IF NOT EXISTS chat_skills (conversation_id TEXT NOT NULL, skill_id TEXT NOT NULL, PRIMARY KEY(conversation_id,skill_id), FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE, FOREIGN KEY(skill_id) REFERENCES agent_skills(id) ON DELETE CASCADE)",
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -145,15 +154,15 @@ type Conversation struct {
 	ID                    string    `json:"id"`    // 对话ID
 	Title                 string    `json:"title"` //对话标题
 	Persona               string    `json:"persona"`
-	AssistantName         string    `json:"assistant_name"` //助手设定名字
-	TitleLocked           int       `json:"title_locked"`   //确定标题
-	InputFormat           string    `json:"input_format"`   //输入格式
-	OutputFormat          string    `json:"output_format"`  //输出格式
-	IsolatedMemoryEnabled bool      `json:"isolated_memory_enabled"`
-	SharedMemoryEnabled   bool      `json:"shared_memory_enabled"`
-	CreatedAt             string    `json:"created_at"` //对话创建时间
-	UpdatedAt             string    `json:"updated_at"` //对话更新时间
-	Messages              []Message `json:"messages"`   //内部文本内容
+	AssistantName         string    `json:"assistant_name"`          //助手设定名字
+	TitleLocked           int       `json:"title_locked"`            //确定标题
+	InputFormat           string    `json:"input_format"`            //输入格式
+	OutputFormat          string    `json:"output_format"`           //输出格式
+	IsolatedMemoryEnabled bool      `json:"isolated_memory_enabled"` // 当前聊天内自动检索旧消息
+	SharedMemoryEnabled   bool      `json:"shared_memory_enabled"`   // 当前聊天是否使用通开记忆
+	CreatedAt             string    `json:"created_at"`              //对话创建时间
+	UpdatedAt             string    `json:"updated_at"`              //对话更新时间
+	Messages              []Message `json:"messages"`                //内部文本内容
 }
 
 type Message struct {
@@ -192,15 +201,19 @@ func (s *Store) listConversations(ctx context.Context) ([]map[string]string, err
 
 func (s *Store) getConversation(ctx context.Context, id string) (*Conversation, error) { // 得到对话
 	chat := &Conversation{Messages: []Message{}}
+	var isolatedMemoryEnabled, sharedMemoryEnabled int
 	err := s.db.QueryRowContext(ctx, "SELECT id,title,persona,assistant_name,title_locked,input_format,output_format,isolated_memory_enabled,shared_memory_enabled,created_at,updated_at FROM conversations WHERE id=?", id).
-		Scan(&chat.ID, &chat.Title, &chat.Persona, &chat.AssistantName, &chat.TitleLocked, &chat.InputFormat, &chat.OutputFormat, &chat.IsolatedMemoryEnabled, &chat.SharedMemoryEnabled, &chat.CreatedAt, &chat.UpdatedAt)
+		Scan(&chat.ID, &chat.Title, &chat.Persona, &chat.AssistantName, &chat.TitleLocked, &chat.InputFormat, &chat.OutputFormat, &isolatedMemoryEnabled, &sharedMemoryEnabled, &chat.CreatedAt, &chat.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
+	chat.IsolatedMemoryEnabled = isolatedMemoryEnabled != 0
+	chat.SharedMemoryEnabled = sharedMemoryEnabled != 0
 	rows, err := s.db.QueryContext(ctx, "SELECT id,role,content,tool_steps_json,reasoning,provider,model,failed,input_format,output_format,failure_reason,created_at FROM messages WHERE conversation_id=? ORDER BY id", id)
 	if err != nil {
 		return nil, err
 	}
+
 	defer rows.Close()
 	for rows.Next() {
 		var message Message

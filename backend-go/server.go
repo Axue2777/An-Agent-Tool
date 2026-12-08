@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
@@ -47,6 +48,10 @@ func (s *Server) routes() http.Handler {
 	router.Post("/chat/settings", s.writeSettings)
 	router.Post("/chat/settings/test", s.testSettings)
 	router.Post("/chat/permissions/score", s.scorePermission)
+	router.Get("/chat/skills", s.listSkills)
+	router.Post("/chat/skills", s.createSkill)
+	router.Patch("/chat/skills/{skill_id}", s.updateSkill)
+	router.Delete("/chat/skills/{skill_id}", s.deleteSkill)
 	router.Get("/chat/memories/shared", s.listSharedMemories)
 	router.Post("/chat/memories/shared", s.createSharedMemory)
 	router.Patch("/chat/memories/shared/{memory_id}", s.updateSharedMemory)
@@ -58,6 +63,13 @@ func (s *Server) routes() http.Handler {
 		r.Get("/", s.listHistory)
 		r.Post("/", s.createHistory)
 		r.Route("/{conversation_id}", func(r chi.Router) {
+			r.Get("/skills", s.chatSkills)
+			r.Put("/skills", s.setChatSkills)
+			r.Get("/dev-tasks", s.listDevTasks)
+			r.Post("/dev-tasks", s.createDevTask)
+			r.Get("/dev-tasks/{dev_task_id}", s.getDevTask)
+			r.Get("/dev-tasks/{dev_task_id}/events", s.listDevEvents)
+			r.Post("/dev-tasks/{dev_task_id}/finish", s.finishDevTask)
 			r.Get("/", s.getHistory)
 			r.Patch("/", s.renameHistory)
 			r.Delete("/", s.deleteHistory)
@@ -97,10 +109,22 @@ func sendError(w http.ResponseWriter, status int, detail string) {
 	sendJSON(w, status, map[string]string{"detail": detail})
 }
 func decodeJSON(r *http.Request, out any) error {
+	return decodeJSONLimit(r, out, 65536)
+}
+
+// 聊天快照可能包含较多项目文件；仅聊天入口使用更大的上限，设置类接口保持原限制。
+func decodeJSONLimit(r *http.Request, out any, limit int64) error {
 	if r.Body == nil {
 		return io.EOF
 	}
-	decoder := json.NewDecoder(io.LimitReader(r.Body, 65537))
+	raw, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(raw)) > limit {
+		return errors.New("JSON 请求体过大")
+	}
+	decoder := json.NewDecoder(bytes.NewReader(raw))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(out); err != nil {
 		return err

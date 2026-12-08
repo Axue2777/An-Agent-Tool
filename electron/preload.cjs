@@ -4,15 +4,13 @@ const { contextBridge, ipcRenderer } = require('electron')
 contextBridge.exposeInMainWorld('agentDesktop', {
   saveArtifact: (relativeUrl, filename) =>
     ipcRenderer.invoke('save-artifact', relativeUrl, filename),
-  copyExistingFile: () => ipcRenderer.invoke('copy-existing-file'),
-  getWorkspace: () => ipcRenderer.invoke('get-workspace'),
   getPermissionMode: () => ipcRenderer.invoke('get-permission-mode'),
   setPermissionMode: mode => ipcRenderer.invoke('set-permission-mode', mode),
   getTheme: () => ipcRenderer.invoke('get-theme'),
-  saveTheme: (color, opacity) => ipcRenderer.invoke('save-theme', color, opacity),
+  saveTheme: (colors, opacity, colorOpacities) =>
+    ipcRenderer.invoke('save-theme', colors, opacity, colorOpacities),
   chooseThemeImage: () => ipcRenderer.invoke('choose-theme-image'),
   clearThemeImage: () => ipcRenderer.invoke('clear-theme-image'),
-  chooseWorkspace: () => ipcRenderer.invoke('choose-workspace'),
   openBackendLogs: () => ipcRenderer.invoke('open-backend-logs'),
   // 先取得绑定本次操作的评分，再按权限模式执行或等待用户确认。
   assessWorkspaceAction: (conversationId, args, taskId) =>
@@ -20,20 +18,23 @@ contextBridge.exposeInMainWorld('agentDesktop', {
   workspaceAction: (conversationId, args, provider, taskId, assessmentId, approved) =>
     ipcRenderer.invoke('workspace-action', conversationId, args, provider, taskId, assessmentId, approved),
   cancelWorkspaceTask: taskId => ipcRenderer.invoke('cancel-workspace-task', taskId),
-  readWorkspaceFile: (conversationId, purpose, provider) =>
-    ipcRenderer.invoke('read-workspace-file', conversationId, purpose, provider),
   pickWorkspaceFile: conversationId => ipcRenderer.invoke('pick-workspace-file', conversationId),
   assessPickedWorkspaceFile: (conversationId, token, purpose) =>
     ipcRenderer.invoke('assess-picked-workspace-file', conversationId, token, purpose),
   readPickedWorkspaceFile: (conversationId, token, purpose, assessmentId, approved) =>
     ipcRenderer.invoke('read-picked-workspace-file', conversationId, token, purpose, assessmentId, approved),
-  saveToWorkspace: (relativeUrl, filename, purpose) =>
-    ipcRenderer.invoke('save-to-workspace', relativeUrl, filename, purpose),
   saveProjectToWorkspace: (manifestUrl, purpose, chatId) =>
     ipcRenderer.invoke('save-project-to-workspace', manifestUrl, purpose, chatId),
   chooseProject: chatId => ipcRenderer.invoke('choose-project', chatId),
   getProject: chatId => ipcRenderer.invoke('get-project', chatId),
   clearProject: chatId => ipcRenderer.invoke('clear-project', chatId),
+  createDevSession: chatId => ipcRenderer.invoke('create-dev-session', chatId),
+  getDevSession: chatId => ipcRenderer.invoke('get-dev-session', chatId),
+  reviewDevSession: chatId => ipcRenderer.invoke('review-dev-session', chatId),
+  applyDevSession: chatId => ipcRenderer.invoke('apply-dev-session', chatId),
+  discardDevSession: chatId => ipcRenderer.invoke('discard-dev-session', chatId),
+  inspectGit: chatId => ipcRenderer.invoke('inspect-git', chatId),
+  readGitDiff: chatId => ipcRenderer.invoke('read-git-diff', chatId),
   readProject: (chatId, purpose, provider, assessmentId, approved) =>
     ipcRenderer.invoke('read-project', chatId, purpose, provider, assessmentId, approved),
   previewProjectChanges: (chatId, url) =>

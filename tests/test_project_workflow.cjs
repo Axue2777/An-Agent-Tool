@@ -53,3 +53,37 @@ test('隔离检查命令按项目类型固定选择', () => {
     scripts: { test: 'node --test' }, dependencies: { vue: '3' },
   }) }]).kind, 'syntax')
 })
+
+test('超过旧清单上限时仍能按路径读取子文件夹文件', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-deep-project-test-'))
+  try {
+    const folder = join(root, 'demo')
+    await mkdir(join(folder, 'zdeep'), { recursive: true })
+    for (let index = 0; index < 300; index++) {
+      await writeFile(join(folder, `file${String(index).padStart(3, '0')}.md`), '普通内容')
+    }
+    await writeFile(join(folder, 'zdeep', 'notes.md'), '# 深层文件')
+    const snapshot = await snapshotProject(folder, { maxFiles: 1, focus: '请读取 zdeep/notes.md' })
+    assert.equal(snapshot.total_files, 301)
+    assert.equal(snapshot.files[0].path, 'zdeep/notes.md')
+    assert.match(snapshot.files[0].content, /深层文件/)
+    assert.ok(snapshot.overview.directories.includes('zdeep'))
+  } finally { await rm(root, { recursive: true, force: true }) }
+})
+
+test('大项目快照可读取更多文件和内容，并明确标记未纳入的文件', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'agent-large-project-test-'))
+  try {
+    const folder = join(root, 'demo')
+    await mkdir(folder)
+    for (let index = 0; index < 150; index++) {
+      await writeFile(join(folder, `part${String(index).padStart(3, '0')}.md`), '项目说明\n'.repeat(160))
+    }
+    const snapshot = await snapshotProject(folder)
+    assert.equal(snapshot.total_files, 150)
+    assert.ok(snapshot.files.length > 40)
+    assert.ok(Buffer.byteLength(JSON.stringify(snapshot)) > 65536)
+    assert.equal(snapshot.files.length + snapshot.omitted_count, 150)
+    assert.equal(snapshot.scan_truncated, false)
+  } finally { await rm(root, { recursive: true, force: true }) }
+})

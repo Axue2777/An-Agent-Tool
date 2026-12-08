@@ -117,7 +117,7 @@ onMounted(load)
     <div class="memory-backdrop">
       <section class="memory-panel" role="dialog" aria-modal="true" aria-label="检索记忆">
         <header><h2>检索记忆</h2><button type="button" @click="emit('close')">关闭</button></header>
-        <p>最近消息照常参与对话；较早的内容只在相关时检索。命中后会先展示给你，确认后才发给当前聊天模型。</p>
+        <p>最近消息照常参与对话；较早的内容会按本轮问题的关键词自动查找。只把相关短片段交给当前聊天模型。</p>
 
         <section class="memory-section">
           <label class="memory-switch">

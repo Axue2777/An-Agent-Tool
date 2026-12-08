@@ -14,16 +14,19 @@ import (
 )
 
 type chatInput struct {
-	Messages         []ChatTurn        `json:"messages"`
-	ConversationID   string            `json:"conversation_id"`
-	WebSearch        *bool             `json:"web_search"`
-	Thinking         bool              `json:"thinking"`
-	AttachmentIDs    []string          `json:"attachment_ids"`
-	ProjectContext   json.RawMessage   `json:"project_context"`
-	WorkspaceEnabled bool              `json:"workspace_enabled"`
-	PreviousAttempt  json.RawMessage   `json:"-"`
-	ApprovedMemories approvedMemoryIDs `json:"approved_memories"`
-	RetrievedMemory  string            `json:"-"`
+	Messages          []ChatTurn        `json:"messages"`
+	ConversationID    string            `json:"conversation_id"`
+	WebSearch         *bool             `json:"web_search"`
+	Thinking          bool              `json:"thinking"`
+	AttachmentIDs     []string          `json:"attachment_ids"`
+	ProjectContext    json.RawMessage   `json:"project_context"`
+	WorkspaceEnabled  bool              `json:"workspace_enabled"`
+	DevelopmentTaskID string            `json:"development_task_id"`
+	DevelopmentPlan   string            `json:"-"`
+	SkillContext      string            `json:"-"`
+	PreviousAttempt   json.RawMessage   `json:"-"`
+	ApprovedMemories  approvedMemoryIDs `json:"approved_memories"`
+	RetrievedMemory   string            `json:"-"`
 }
 type chatResult struct {
 	Reply          string `json:"reply"`
@@ -41,7 +44,7 @@ type activeTask struct {
 
 func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string) {
 	var input chatInput
-	if err := decodeJSON(r, &input); err != nil {
+	if err := decodeJSONLimit(r, &input, 1_000_000); err != nil {
 		return input, Settings{}, 422, "聊天参数无效"
 	}
 	if len(input.Messages) < 1 || len(input.Messages) > 50 {
@@ -59,6 +62,24 @@ func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string
 	if input.ConversationID != "" && !uuidPattern.MatchString(input.ConversationID) {
 		return input, Settings{}, 422, "聊天编号无效"
 	}
+	if input.DevelopmentTaskID != "" {
+		if !uuidPattern.MatchString(input.DevelopmentTaskID) || input.ConversationID == "" {
+			return input, Settings{}, 422, "开发任务编号无效"
+		}
+		item, err := s.store.devTask(r.Context(), input.ConversationID, input.DevelopmentTaskID)
+		if err != nil || item.Status != "active" {
+			return input, Settings{}, 422, "开发任务不存在或已完成"
+		}
+		raw, _ := json.Marshal(item)
+		input.DevelopmentPlan = string(raw)
+	}
+	if input.ConversationID != "" {
+		var err error
+		input.SkillContext, err = s.store.skillContext(r.Context(), input.ConversationID)
+		if err != nil {
+			return input, Settings{}, 500, "读取当前聊天技能失败"
+		}
+	}
 	if len(input.AttachmentIDs) > 20 {
 		return input, Settings{}, 422, "附件数量无效"
 	}
@@ -72,7 +93,7 @@ func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string
 			return input, Settings{}, 422, "附件不属于当前聊天"
 		}
 	}
-	if len(input.ProjectContext) > 120000 {
+	if len(input.ProjectContext) > 800000 {
 		return input, Settings{}, 422, "项目快照过大"
 	}
 	config, err := s.settings.load()
@@ -112,6 +133,15 @@ func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string
 		if err != nil {
 			return input, config, 422, "记忆已变化，请重新预览后发送"
 		}
+	} else if input.ConversationID != "" {
+		chat, err := s.store.getConversation(r.Context(), input.ConversationID)
+		if err == nil && (chat.IsolatedMemoryEnabled || chat.SharedMemoryEnabled) {
+			input.RetrievedMemory, err = s.store.automaticMemoryContext(r.Context(), chat,
+				input.Messages[len(input.Messages)-1].Content)
+			if err != nil {
+				return input, config, 500, "检索记忆失败"
+			}
+		}
 	}
 	return input, config, 0, ""
 }
@@ -144,6 +174,9 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 	result := chatResult{ConversationID: input.ConversationID, ToolSteps: []any{},
 		Provider: config.Provider, Model: config.modelName(), OutputFormat: "markdown"}
 	chatID := input.ConversationID
+	if input.DevelopmentTaskID != "" {
+		s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "run_start", "开始执行开发任务", map[string]any{"model": config.modelName()})
+	}
 	chat, err := s.store.getConversation(ctx, chatID)
 	if err != nil {
 		if !errors.Is(err, sql.ErrNoRows) {
@@ -189,6 +222,7 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
+			s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "stopped", "用户停止本轮执行", map[string]any{})
 			if modelResult.Reply != "" {
 				_ = s.appendRecord(chatID, "助手（已停止，内容不完整）", modelResult.Reply)
 			}
@@ -198,6 +232,7 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 			return result, context.Canceled
 		}
 		_ = s.store.failUserTurn(context.Background(), messageID, modelError(err, config))
+		s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "failed", "本轮执行失败", map[string]any{})
 		_ = s.appendRecord(chatID, "错误", "Agent 执行失败")
 		return result, err
 	}
@@ -231,6 +266,7 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 	if err := s.appendRecord(chatID, "助手", result.Reply); err != nil {
 		return result, err
 	}
+	s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "run_done", "本轮回答已完成", map[string]any{"tool_count": len(steps)})
 	return result, nil
 }
 func (s *Server) plainChat(w http.ResponseWriter, r *http.Request) {

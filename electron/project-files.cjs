@@ -34,9 +34,9 @@ function validProjectManifest(data) {
   return true
 }
 
-function validChangeManifest(data) {
+function validChangeManifest(data, limits = { maxFiles: 20, maxBytes: 300000 }) {
   if (!data || !validPart(data.project_name) || !Array.isArray(data.files)
-      || data.files.length < 1 || data.files.length > 20) return false
+      || data.files.length < 1 || data.files.length > limits.maxFiles) return false
   const names = new Set()
   let bytes = 0
   for (const file of data.files) {
@@ -53,7 +53,7 @@ function validChangeManifest(data) {
     if ([...names].some(other => key.startsWith(other + '/') || other.startsWith(key + '/'))) return false
     names.add(key)
     bytes += file.content === null ? 0 : Buffer.byteLength(file.content)
-    if (bytes > 300000) return false
+    if (bytes > limits.maxBytes) return false
   }
   return true
 }

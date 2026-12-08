@@ -17,8 +17,8 @@ func (m *memoryCaptureModel) Stream(_ context.Context, _ Settings, messages []Ch
 	return modelResult{Reply: "已回答"}, nil
 }
 
-// 旧消息只属于原聊天；检索预览不会自动把它发给模型。
-func TestIsolatedMemoryRequiresPerTurnApproval(t *testing.T) {
+// 旧消息只属于原聊天；相关内容会自动进入当前轮上下文。
+func TestIsolatedMemoryAutomaticallyRetrievesRelevantHistory(t *testing.T) {
 	call := func(_ *testing.T, handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 		return settingsCall(handler, method, path, body, "")
 	}
@@ -58,6 +58,11 @@ func TestIsolatedMemoryRequiresPerTurnApproval(t *testing.T) {
 	if len(found.Items) != 1 || found.Items[0].Scope != "isolated" {
 		t.Fatalf("未检索到旧消息：%+v", found.Items)
 	}
+	var indexed int
+	if err := s.store.db.QueryRowContext(t.Context(),
+		"SELECT COUNT(*) FROM memory_index WHERE conversation_id=?", owner).Scan(&indexed); err != nil || indexed == 0 {
+		t.Fatal("旧消息未进入关键词目录", err, indexed)
+	}
 	if response := call(t, s.routes(), "POST", "/chat/history/"+other+"/memory-preview", `{"query":"机械键盘还有库存吗"}`); response.Code != 200 || strings.Contains(response.Body.String(), "12 件") {
 		t.Fatalf("其他聊天看到了隔离记忆：%d %s", response.Code, response.Body)
 	}
@@ -65,8 +70,8 @@ func TestIsolatedMemoryRequiresPerTurnApproval(t *testing.T) {
 	if response := call(t, s.routes(), "POST", "/chat", noApproval); response.Code != 200 {
 		t.Fatalf("普通聊天失败：%d %s", response.Code, response.Body)
 	}
-	if strings.Contains(model.prompts[len(model.prompts)-1], "12 件") {
-		t.Fatal("未确认的旧消息进入模型请求")
+	if !strings.Contains(model.prompts[len(model.prompts)-1], "机械键盘库存 12 件") {
+		t.Fatal("相关旧消息没有自动检索进入模型请求")
 	}
 
 	approved := fmt.Sprintf(`{"conversation_id":"%s","messages":[{"role":"user","content":"%s"}],"web_search":false,"approved_memories":{"isolated_message_ids":[%s],"digests":{"isolated:%s":"%s"}}}`, owner, question, found.Items[0].ID, found.Items[0].ID, found.Items[0].Digest)
@@ -82,7 +87,7 @@ func TestIsolatedMemoryRequiresPerTurnApproval(t *testing.T) {
 	}
 }
 
-// 通开记忆仅由用户明确添加，且当前聊天开启后仍需本轮勾选才会发送。
+// 通开记忆仅由用户明确添加；开启的聊天按关键词自动检索。
 func TestSharedMemoryIsOptInAndEditable(t *testing.T) {
 	call := func(_ *testing.T, handler http.Handler, method, path, body string) *httptest.ResponseRecorder {
 		return settingsCall(handler, method, path, body, "")
@@ -134,8 +139,8 @@ func TestSharedMemoryIsOptInAndEditable(t *testing.T) {
 	if response := call(t, s.routes(), "POST", "/chat", without); response.Code != 200 {
 		t.Fatal(response.Body)
 	}
-	if strings.Contains(model.prompts[len(model.prompts)-1], "我喜欢 Vue") {
-		t.Fatal("通开记忆未经本轮确认便发送")
+	if !strings.Contains(model.prompts[len(model.prompts)-1], "我喜欢 Vue") {
+		t.Fatal("通开记忆没有自动发送给开启的聊天")
 	}
 	withApproval := fmt.Sprintf(`{"conversation_id":"%s","messages":[{"role":"user","content":"Vue 项目"}],"web_search":false,"approved_memories":{"shared_memory_ids":["%s"],"digests":{"shared:%s":"%s"}}}`, chat, item.ID, item.ID, found.Items[0].Digest)
 	if response := call(t, s.routes(), "POST", "/chat", withApproval); response.Code != 200 {

@@ -3,9 +3,10 @@ import { ref, onMounted, computed, watch, nextTick, onUnmounted } from 'vue'
 import NewChatSetup from './components/NewChatSetup.vue'
 import KnowledgePanel from './components/KnowledgePanel.vue'
 import MemoryPanel from './components/MemoryPanel.vue'
+import DevelopmentPanel from './components/DevelopmentPanel.vue'
 import ApiSettings from './components/ApiSettings.vue'
 import ThemeSettings from './components/ThemeSettings.vue'
-import { Copy, Check, Square, Download, FolderOpen } from '@lucide/vue'
+import { Copy, Check, Square } from '@lucide/vue'
 import { marked } from 'marked'
 import { readChatStream } from './chat_stream'
 import DOMPurify from 'dompurify'
@@ -16,8 +17,9 @@ const showKnowledgePanel = ref(false)
 const showMemoryPanel = ref(false)
 const isolatedMemoryEnabled = ref(true)
 const sharedMemoryEnabled = ref(false)
-const pendingMemoryApproval = ref(null)
 const showProjectPanel = ref(false)
+const showDevelopmentPanel = ref(false)
+const activeDevelopmentTask = ref(null)
 const showPersonaEditor = ref(false)
 const personaDraft = ref('')
 const currentPersona = ref('')
@@ -35,8 +37,8 @@ const imageAvailable = ref(false)
 const desktopAvailable = Boolean(window.agentDesktop)
 const permissionMode = ref('manual')
 const permissionModeSaving = ref(false)
-const workspaceFolder = ref('')
 const pendingWorkspaceAction = ref(null)
+const pendingArtifactSave = ref(null)
 const pendingProjectRead = ref(null)
 const pendingPickedFileRead = ref(null)
 const workspaceActionBusy = ref(false)
@@ -320,14 +322,34 @@ async function refreshProjectInfo() {
   if (conversationId.value === id) projectCheckpoints.value = checkpoints
 }
 
+// 每段聊天只恢复自己的开发任务；切换聊天时不借用上一段的任务编号。
+async function refreshDevelopmentTask() {
+  const id = conversationId.value
+  if (!id) { activeDevelopmentTask.value = null; return }
+  const data = await requestJson(`/chat/history/${encodeURIComponent(id)}/dev-tasks`)
+  if (conversationId.value === id) {
+    activeDevelopmentTask.value = (data.tasks || []).find(item => item.status === 'active') || null
+  }
+}
+
+function continueDevelopmentTask(task) {
+  if (!task || loading.value) return
+  showDevelopmentPanel.value = false
+  input.value = '请继续当前开发任务，先检查已完成步骤，再完成剩余步骤并更新计划。'
+  send()
+}
+
 watch(conversationId, () => {
   // 切换聊天立即清空旧项目，异步读取完成前不会把上一聊天的项目带入本轮请求。
   currentProject.value = null
   projectCheckpoints.value = []
   showProjectPanel.value = false
+  showDevelopmentPanel.value = false
+  activeDevelopmentTask.value = null
   projectPreview.value = null
   projectCheckResult.value = null
   refreshProjectInfo().catch(cause => { error.value = `读取项目信息失败：${cause.message}` })
+  refreshDevelopmentTask().catch(cause => { error.value = `读取开发任务失败：${cause.message}` })
 })
 
 async function chooseExistingProject() {
@@ -433,20 +455,6 @@ async function checkCurrentProject(autoRepair = false) {
   }
 }
 
-// 工作文件夹由系统目录选择器设置；路径只显示，不发送给聊天模型。
-async function chooseWorkspace() {
-  if (!desktopAvailable || loading.value) return
-  try {
-    const result = await window.agentDesktop.chooseWorkspace()
-    if (!result.canceled) {
-      workspaceFolder.value = result.folder
-      currentProject.value = null
-      await refreshProjectInfo()
-      fileNotice.value = `工作文件夹已设置：${result.folder}`
-    }
-  } catch (cause) { error.value = `设置工作文件夹失败：${cause.message}` }
-}
-
 // 安装版无需寻找隐藏的终端窗口，直接打开当前用户的后台日志目录。
 async function openBackendLogs() {
   if (!desktopAvailable) return
@@ -494,14 +502,6 @@ function answerPickedFileRead(allow) {
   if (!request) return
   pendingPickedFileRead.value = null
   request.resolve(allow)
-}
-
-async function copyExistingFile() {
-  if (!desktopAvailable) return
-  try {
-    const result = await window.agentDesktop.copyExistingFile()
-    if (!result.canceled) fileNotice.value = `已复制到你选择的位置：${result.filename}`
-  } catch (cause) { error.value = `复制文件失败：${cause.message}` }
 }
 
 // 对模型正文中的成果链接先检查是否真的存在，失败时留在聊天页。
@@ -605,23 +605,6 @@ async function requestJson(url, options = {}) {
   }
   if (data === null) throw new Error('接口未返回 JSON，请检查后端和 Vite 代理')
   return data
-}
-
-// 只把用户在本轮预览后勾选的记忆编号交给后端，内容由后端再次核对。
-function answerMemoryApproval(action) {
-  const pending = pendingMemoryApproval.value
-  if (!pending) return
-  pendingMemoryApproval.value = null
-  if (action === 'cancel') { pending.resolve(null); return }
-  if (action === 'skip') {
-    pending.resolve({ isolated_message_ids: [], shared_memory_ids: [], digests: {} })
-    return
-  }
-  pending.resolve({
-    isolated_message_ids: pending.items.filter(item => item.selected && item.scope === 'isolated').map(item => Number(item.id)),
-    shared_memory_ids: pending.items.filter(item => item.selected && item.scope === 'shared').map(item => item.id),
-    digests: Object.fromEntries(pending.items.filter(item => item.selected).map(item => [`${item.scope}:${item.id}`, item.digest])),
-  })
 }
 
 function applyMemorySettings(settings) {
@@ -930,13 +913,18 @@ async function changePermissionMode() {
   } finally { permissionModeSaving.value = false }
 }
 
+// 后端事件放入 Vue ref 后会变成 Proxy；Electron IPC 只能接收可克隆的普通数据。
+function plainWorkspaceArgs(args) {
+  return JSON.parse(JSON.stringify(args))
+}
+
 async function assessPendingWorkspaceAction(item) {
   if (!item || pendingWorkspaceAction.value?.request_id !== item.request_id) return
   pendingWorkspaceAction.value.assessing = true
   pendingWorkspaceAction.value.assessmentError = ''
   try {
     const assessment = await window.agentDesktop.assessWorkspaceAction(
-      item.conversation_id, item.arguments, item.task_id)
+      item.conversation_id, plainWorkspaceArgs(item.arguments), item.task_id)
     if (pendingWorkspaceAction.value?.request_id !== item.request_id) return
     pendingWorkspaceAction.value.assessment = assessment
     progress.value = assessment.requires_approval
@@ -963,7 +951,7 @@ async function answerWorkspaceAction(allow, automatic = false) {
   try {
     if (allow && !stopping.value && activeTaskId.value === item.task_id) {
       result = await window.agentDesktop.workspaceAction(
-        item.conversation_id, item.arguments,
+        item.conversation_id, plainWorkspaceArgs(item.arguments),
         `${currentProvider.value} / ${currentModel.value}`, item.task_id,
         item.assessment.id, !automatic)
     }
@@ -976,6 +964,44 @@ async function answerWorkspaceAction(allow, automatic = false) {
   } catch (cause) { if (!stopping.value) error.value = `文件操作结果回传失败：${cause.message}` }
   if (pendingWorkspaceAction.value?.request_id === item.request_id) pendingWorkspaceAction.value = null
   workspaceActionBusy.value = false
+}
+
+function answerArtifactSave(allow) {
+  const pending = pendingArtifactSave.value
+  if (!pending) return
+  pendingArtifactSave.value = null
+  pending.resolve(allow)
+}
+
+// 工具真的生成了文件后，优先保存到本聊天的项目；沿用同一套评分和权限模式。
+async function saveArtifactIntoProject(url, filename, purpose) {
+  const chatId = conversationId.value
+  if (!desktopAvailable || !chatId || !currentProject.value) return null
+  const safeName = String(filename || '成果文件.md').split(/[\\/]/).at(-1)
+  if (!safeName || safeName === '.' || safeName === '..') throw new Error('生成文件名无效')
+  const base = { operation: 'save_artifact', path: safeName,
+    artifact_url: url, purpose: purpose.slice(0, 300) }
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const args = attempt === 0 ? base : { ...base,
+      path: safeName.replace(/(\.[^.]+)?$/, `-${Date.now()}$1`) }
+    const assessment = await window.agentDesktop.assessWorkspaceAction(chatId, args, chatId)
+    let approved = false
+    if (assessment.requires_approval) {
+      const allow = await new Promise(resolve => {
+        pendingArtifactSave.value = { path: args.path, purpose, assessment, resolve }
+      })
+      if (!allow) return { canceled: true }
+      approved = true
+    }
+    try {
+      return await window.agentDesktop.workspaceAction(chatId, args,
+        `${currentProvider.value} / ${currentModel.value}`, chatId, assessment.id, approved)
+    } catch (cause) {
+      if (attempt === 0 && /目标已存在/.test(cause.message)) continue
+      throw cause
+    }
+  }
+  return null
 }
 
 // 发送仍走流式接口；消息入库由后端负责，前端不要重复保存。
@@ -1024,40 +1050,17 @@ async function send({ resume = false } = {}) {
       if (snapshot.canceled) { loading.value = false; progress.value = ''; return }
       projectContext = { project_name: snapshot.project_name, files: snapshot.files,
         omitted: snapshot.omitted, omitted_count: snapshot.omitted_count,
-        total_files: snapshot.total_files }
-      if (snapshot.omitted_count) {
-        fileNotice.value = `本轮读取 ${snapshot.files.length} 个文件；另有 ${snapshot.omitted_count} 个文件未读取。`
+        total_files: snapshot.total_files, overview: snapshot.overview,
+        scan_truncated: snapshot.scan_truncated, unreadable_count: snapshot.unreadable_count }
+      if (snapshot.omitted_count || snapshot.scan_truncated || snapshot.unreadable_count) {
+        fileNotice.value = `本轮读取 ${snapshot.files.length} 个文件；${snapshot.omitted_count || 0} 个未收入快照` +
+          (snapshot.unreadable_count ? `，${snapshot.unreadable_count} 处无法读取` : '') +
+          (snapshot.scan_truncated ? '；目录扫描达到上限，可指定子目录继续读取' : '') + '。'
       }
     } catch (cause) { error.value = `读取项目失败：${cause.message}`; loading.value = false; progress.value = ''; return }
     loading.value = false
   }
-  let approvedMemories = { isolated_message_ids: [], shared_memory_ids: [], digests: {} }
-  if (isolatedMemoryEnabled.value || sharedMemoryEnabled.value) {
-    loading.value = true
-    progress.value = '正在当前聊天中检索相关记忆…'
-    try {
-      const preview = await requestJson(`/chat/history/${encodeURIComponent(conversationId.value)}/memory-preview`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: text.slice(0, 300) }),
-      })
-      if (preview.items.length) {
-        progress.value = '等待你确认本轮使用的记忆…'
-        approvedMemories = await new Promise(resolve => {
-          pendingMemoryApproval.value = {
-            items: preview.items.map(item => ({ ...item, selected: true })),
-            provider: `${currentProvider.value} / ${currentModel.value}`, resolve,
-          }
-        })
-        if (!approvedMemories) return
-      }
-    } catch (cause) {
-      error.value = `检索记忆失败：${cause.message}`
-      return
-    } finally {
-      progress.value = ''
-      loading.value = false
-    }
-  }
+  // 旧聊天的相关片段由 Go 后端按关键词自动检索；文件读取仍沿用独立审批。
   // 新问题开始时清除上一轮的临时进度。
   liveToolSteps.value = []
   streamingText.value = ''
@@ -1089,7 +1092,7 @@ async function send({ resume = false } = {}) {
         attachment_ids: pendingAttachmentIds.value,
         project_context: projectContext,
         workspace_enabled: desktopAvailable && !!currentProject.value,
-        approved_memories: approvedMemories,
+        development_task_id: activeDevelopmentTask.value?.id || '',
       }),
     })
     if (!response.ok) {
@@ -1116,6 +1119,7 @@ async function send({ resume = false } = {}) {
       save_pdf: '制作 PDF',
       save_text_file: '保存文件',
       workspace_action: '操作工作文件夹',
+      update_dev_plan: '更新开发计划',
     }
 
 
@@ -1177,6 +1181,9 @@ async function send({ resume = false } = {}) {
         progress.value = event.result?.error
           ? `${name}未成功，正在处理…`
           : `${name}完成，正在处理下一步…`
+        if (event.name === 'update_dev_plan') {
+          refreshDevelopmentTask().catch(() => {})
+        }
       }
       if (event.type === 'error') throw new Error(event.message)
       if (event.type === 'done') {
@@ -1207,8 +1214,8 @@ async function send({ resume = false } = {}) {
       }
     })
     if (!completed) throw new Error('连接提前结束，未收到最终结果')
-    // 聊天完成后逐份请求用户确认，再把成果写进固定工作文件夹。
-    if (desktopAvailable && workspaceFolder.value && finishedData) {
+    // 生成物只写到当前聊天选中的文件夹；没有选文件夹时仍可手动下载。
+    if (desktopAvailable && currentProject.value && finishedData) {
       for (const step of finishedData.tool_steps || []) {
         if (step.result?.manifest_url) {
           await saveGeneratedProject(step, `根据本轮问题创建项目：${text}`)
@@ -1224,10 +1231,17 @@ async function send({ resume = false } = {}) {
           saved.name === 'workspace_action' && saved.result?.action === 'artifact_saved'
           && saved.result?.artifact_url === url)) continue
         const filename = step.result?.filename || '成果文件.md'
+        // 同一轮若 Agent 已直接写出同名项目文件，不再另存一份重复成果。
+        if ((finishedData.tool_steps || []).some(saved =>
+          saved.name === 'workspace_action' && !saved.result?.error
+          && saved.result?.path === filename
+          && ['created', 'updated', 'artifact_saved'].includes(saved.result?.action))) continue
         try {
-          const saved = await window.agentDesktop.saveToWorkspace(
-            url, filename, `根据本轮问题生成：${text.slice(0, 120)}`)
-          if (!saved.canceled) fileNotice.value = `成果已保存：${saved.path}`
+          const purpose = `根据本轮问题生成：${text.slice(0, 120)}`
+          const saved = await saveArtifactIntoProject(url, filename, purpose)
+          if (saved && !saved.canceled) {
+            fileNotice.value = `成果已保存：${currentProject.value.working_path || currentProject.value.path} / ${saved.path}`
+          }
         } catch (cause) { error.value = `保存工作文件失败：${cause.message}` }
       }
     }
@@ -1241,12 +1255,14 @@ async function send({ resume = false } = {}) {
     // 成功、失败或取消，都在事件流处理结束后统一收尾。
     activeTaskId.value = null
     pendingWorkspaceAction.value = null
+    if (pendingArtifactSave.value) answerArtifactSave(false)
     stopping.value = false
     progress.value = '正在刷新历史…'
 
     try {
       await loadHistory()
       await refreshFiles()
+      await refreshDevelopmentTask()
     } catch (err) {
       const warning = `历史列表刷新失败：${err.message}`
       error.value = error.value ? `${error.value}；${warning}` : warning
@@ -1336,8 +1352,6 @@ onMounted(async () => {
     loading.value = false
   }
   if (desktopAvailable) {
-    try { workspaceFolder.value = (await window.agentDesktop.getWorkspace()).folder || '' }
-    catch (cause) { error.value = `读取工作文件夹设置失败：${cause.message}` }
     try { permissionMode.value = (await window.agentDesktop.getPermissionMode()).mode }
     catch (cause) { error.value = `读取权限模式失败：${cause.message}` }
   }
@@ -1358,7 +1372,7 @@ onUnmounted(() => clearTimeout(copyTimer))
         <!-- 品牌图标沿用网页标签和桌面安装包的同一设计。 -->
         <div class="sidebar-brand">
           <img src="/agent-workspace-icon.png" alt="" width="30" height="30" />
-          <strong>Agent 工作台 <small>v0.1.4</small></strong>
+          <strong>Agent 工作台 <small>v0.1.5</small></strong>
         </div>
         <button class="icon-button" @click="sidebarOpen = false"
           title="收起侧栏" aria-label="收起侧栏">‹</button>
@@ -1411,38 +1425,32 @@ onUnmounted(() => clearTimeout(copyTimer))
 
     <main class="chat-area">
       <header class="chat-header">
-        <button v-if="!sidebarOpen" class="icon-button"
-          @click="sidebarOpen = true" title="展开侧栏" aria-label="展开侧栏">›</button>
+        <button v-if="!sidebarOpen" class="assistant-edit"
+          @click="sidebarOpen = true" title="展开侧栏" aria-label="展开侧栏">展开侧栏</button>
         <!-- 顶部标题与当前选中的聊天同步。 -->
         <span class="current-chat-title" :title="currentChatTitle">
           {{ currentChatTitle }}
         </span>
         <button type="button" class="assistant-edit" :disabled="loading || !conversationId"
-          @click="renameChat(savedChats.find(chat => chat.id === conversationId))"
-          title="重命名当前聊天">重命名</button>
-        <button type="button" class="assistant-edit" :disabled="loading || !conversationId"
           @click="openPersonaEditor" aria-label="助手设定"
           title="调整当前聊天的助手设定">{{ currentAssistantName }}设定</button>
         <button type="button" class="assistant-edit" :disabled="loading || !conversationId"
           @click="showMemoryPanel = true" aria-label="检索记忆" title="管理隔离与通开记忆">记忆</button>
-        <!-- 顶部项目入口只管理当前聊天的项目绑定。 -->
+        <button type="button" class="assistant-edit" :disabled="!conversationId"
+          @click="showDevelopmentPanel = true" aria-label="开发任务" title="计划、隔离工作区与执行记录">
+          开发任务{{ activeDevelopmentTask ? ' · 进行中' : '' }}
+        </button>
+        <!-- 项目选择和文件相关设置只从此入口进入，文件卡片负责展示结果。 -->
         <button v-if="desktopAvailable" type="button" class="assistant-edit"
           :disabled="loading || !conversationId" @click="showProjectPanel = true"
-          aria-label="当前聊天项目" :title="currentProject?.path || '为当前聊天选择项目'">
-          项目：{{ currentProject?.name || '未选择' }}
+          aria-label="项目与文件" :title="currentProject?.path || '为当前聊天选择项目'">
+          项目与文件{{ currentProject ? ` · ${currentProject.name}` : '' }}
         </button>
-        <button v-if="desktopAvailable" type="button" class="assistant-edit copy-file-button"
-          :disabled="loading" @click="copyExistingFile"
-          aria-label="复制文件"
-          title="先选择本机文件，再选择保存位置">复制文件</button>
-        <button v-if="desktopAvailable" type="button" class="assistant-edit workspace-button"
-          :disabled="loading" @click="chooseWorkspace" title="设置固定工作文件夹"
-          aria-label="设置工作文件夹">工作文件夹</button>
         <ApiSettings :busy="loading" @updated="applyApiSettings" />
         <ThemeSettings />
-        <button type="button" class="icon-button" title="资料库" aria-label="资料库"
+        <button type="button" class="assistant-edit" title="资料库" aria-label="资料库"
           :disabled="loading || !conversationId" @click="showKnowledgePanel = true">
-          <FolderOpen :size="18" />
+          资料库
         </button>
         <NewChatSetup
           v-if="showNewChatSetup"
@@ -1457,33 +1465,45 @@ onUnmounted(() => clearTimeout(copyTimer))
           :conversation-id="conversationId" :busy="loading"
           :isolated-enabled="isolatedMemoryEnabled" :shared-enabled="sharedMemoryEnabled"
           @close="showMemoryPanel = false" @changed="applyMemorySettings" />
+        <DevelopmentPanel v-if="showDevelopmentPanel && conversationId" :key="conversationId"
+          :conversation-id="conversationId" :project="currentProject" :busy="loading"
+          @close="showDevelopmentPanel = false"
+          @changed="refreshDevelopmentTask(); refreshProjectInfo()"
+          @continue="continueDevelopmentTask" />
         <!-- 生成期间禁止导出，避免下载到尚未写完的记录。 -->
-        <button type="button" class="icon-button export-chat"
+        <button type="button" class="assistant-edit export-chat"
           :disabled="loading || exporting || !conversationId || !messages.length"
           title="导出 Markdown" aria-label="导出 Markdown" @click="exportChat">
-          <Download :size="18" />
+          导出 Markdown
         </button>
       </header>
       <Teleport to="body">
         <div v-if="showProjectPanel" class="persona-backdrop">
-          <section class="persona-panel project-picker-panel" role="dialog" aria-modal="true" aria-label="当前聊天项目">
-            <h2>当前聊天项目</h2>
-            <p>此处选择只属于当前聊天。可选桌面或其他现有文件夹；Agent 的文件搜索、读取和修改以该文件夹为范围。</p>
-            <p>工作文件夹：{{ workspaceFolder || '未设置' }}</p>
-            <p>当前项目：{{ currentProject?.path || '未选择' }}</p>
+          <section class="persona-panel project-picker-panel" role="dialog" aria-modal="true" aria-label="项目与文件">
+            <h2>项目与文件</h2>
+            <p>每段聊天只选一个工作项目文件夹，读取、修改、保存成果都使用这里。可选桌面或其他现有文件夹。</p>
+            <p>当前文件夹：{{ currentProject?.path || '未选择' }}</p>
+            <div class="project-controls">
+              <button type="button" :disabled="loading" @click="chooseExistingProject">选择工作项目文件夹</button>
+              <button type="button" :disabled="loading || !currentProject" @click="clearCurrentProject">解除文件夹绑定</button>
+            </div>
+            <h3>文件与检查</h3>
+            <div class="project-controls">
+              <button type="button" :disabled="loading || !currentProject" @click="showProjectPanel = false; checkCurrentProject()">运行项目检查</button>
+              <button type="button" @click="openBackendLogs">打开后台日志</button>
+            </div>
+            <h3>操作权限</h3>
             <label>Agent 文件权限模式
               <select v-model="permissionMode" :disabled="loading || permissionModeSaving"
                 @change="changePermissionMode">
                 <option value="manual">手动批准：每项操作都询问</option>
                 <option value="ai">AI 批准：0–6 分自动执行</option>
+                <option value="auto">宽松自动批准：0–8 分自动执行</option>
               </select>
             </label>
-            <p>两种模式都会先由 AI 评分。本地规则会提高危险操作的最低分；7–10 分始终需要你确认并显示警告。评分失败按 10 分处理。</p>
-            <p>操作范围仍是当前聊天选中的项目文件夹；终端命令可能访问项目外文件和网络，执行前始终需要确认。</p>
-            <div>
-              <button type="button" @click="chooseWorkspace">设置工作文件夹</button>
-              <button type="button" @click="chooseExistingProject">选择允许操作的文件夹</button>
-              <button type="button" :disabled="!currentProject" @click="clearCurrentProject">解除绑定</button>
+            <p>三种模式都会先由 AI 评分。宽松自动批准允许普通读取等 0–8 分操作直接执行；删除、移动、运行代码、终端命令、敏感文件和评分失败仍须你确认。</p>
+            <p>Agent 文件操作仅限当前聊天选中的文件夹。终端命令可能访问文件夹外和网络，执行前始终询问。</p>
+            <div class="project-panel-footer">
               <button type="button" @click="showProjectPanel = false">完成</button>
             </div>
           </section>
@@ -1533,18 +1553,9 @@ onUnmounted(() => clearTimeout(copyTimer))
         </section>
         <section class="context-card files-card" aria-label="本聊天文件">
           <strong>▣ 本聊天文件</strong>
-          <small v-if="desktopAvailable">工作文件夹：{{ workspaceFolder || '未设置' }}</small>
           <button v-if="desktopAvailable" type="button" :disabled="loading"
             @click="readWorkspaceFile">读取本机文件</button>
-          <div v-if="desktopAvailable" class="project-controls">
-            <button type="button" @click="openBackendLogs"
-              title="打开后台日志文件夹" aria-label="打开后台日志文件夹">后台日志</button>
-            <button type="button" :disabled="loading || !conversationId"
-              @click="showProjectPanel = true">管理当前项目</button>
-            <button type="button" :disabled="loading || !currentProject"
-              @click="checkCurrentProject()">运行项目检查</button>
-          </div>
-          <small v-if="currentProject">当前代码项目：{{ currentProject.path }}</small>
+          <small v-if="currentProject">项目：{{ currentProject.path }}</small>
           <div v-if="projectCheckpoints.length" class="project-checkpoints">
             <strong>改动检查点</strong>
             <button v-for="checkpoint in projectCheckpoints" :key="checkpoint.id"
@@ -1599,11 +1610,12 @@ onUnmounted(() => clearTimeout(copyTimer))
         aria-label="聊天消息"
         @scroll="handleMessageScroll"
       >
-        <article v-for="(message, index) in messages" :key="index">
+        <article v-for="(message, index) in messages" :key="index"
+          :class="message.role === 'user' ? 'user-message' : 'assistant-message'">
           <!-- 助手回答显示复制按钮，用户消息保持原样。 -->
           <div class="message-header">
             <strong>{{ message.role === 'user' ? '你' : currentAssistantName }}</strong>
-            <small v-if="message.failed" class="message-failed">本轮失败，不会加入后续对话</small>
+            <small v-if="message.failed" class="message-failed">本轮失败；后续会收到失败状态，失败回答不算完成结果</small>
             <button v-if="message.role === 'assistant'"
               type="button" class="copy-button"
               :title="copiedMessage === message ? '已复制' : '复制回答'"
@@ -1649,7 +1661,7 @@ onUnmounted(() => clearTimeout(copyTimer))
               </p>
               <button v-if="desktopAvailable && step.result?.manifest_url"
                 type="button" class="report-download save-local"
-                @click="saveGeneratedProject(step)">保存项目到工作文件夹</button>
+                @click="saveGeneratedProject(step)">保存项目到当前文件夹</button>
               <button v-if="desktopAvailable && step.result?.changes_url"
                 type="button" class="report-download save-local"
                 @click="openProjectPreview(step)">预览代码改动</button>
@@ -1713,24 +1725,6 @@ onUnmounted(() => clearTimeout(copyTimer))
       </div>
 
       <!-- 文件权限请求固定显示在输入框上方，默认只允许一次读取。 -->
-      <section v-if="pendingMemoryApproval" class="workspace-approval-panel"
-        role="dialog" aria-modal="false" aria-label="确认检索记忆">
-        <strong>本轮找到相关记忆，允许发送给聊天模型吗？</strong>
-        <p>接收方：{{ pendingMemoryApproval.provider }}。仅发送下方勾选的片段，本轮有效。</p>
-        <ul class="memory-approval-list">
-          <li v-for="item in pendingMemoryApproval.items" :key="`${item.scope}:${item.id}`">
-            <label><input v-model="item.selected" type="checkbox" />
-              {{ item.scope === 'isolated' ? '当前聊天旧消息' : '通开记忆' }}
-            </label>
-            <p>{{ item.content }}</p>
-          </li>
-        </ul>
-        <div class="workspace-approval-actions">
-          <button type="button" @click="answerMemoryApproval('cancel')">取消发送</button>
-          <button type="button" @click="answerMemoryApproval('skip')">不用记忆继续</button>
-          <button type="button" @click="answerMemoryApproval('allow')">发送勾选记忆</button>
-        </div>
-      </section>
       <section v-if="pendingPickedFileRead" class="workspace-approval-panel"
         role="dialog" aria-modal="false" aria-label="确认读取文件">
         <strong>允许读取这个文件？</strong>
@@ -1751,10 +1745,22 @@ onUnmounted(() => clearTimeout(copyTimer))
         <p>用途：{{ pendingProjectRead.purpose }}</p>
         <p>权限风险：{{ pendingProjectRead.assessment.score }}/10 · {{ pendingProjectRead.assessment.reason }}</p>
         <p v-if="pendingProjectRead.assessment.score >= 7" role="alert">高风险警告：请核对选中的项目目录，再决定是否读取。</p>
-        <p>本轮最多读取 40 个文件、100 KB 内容；下轮会重新询问。</p>
+        <p>本轮快照最多读取 120 个文件、约 240 KB 内容；未收入快照的子文件可在你批准后继续逐个读取。</p>
         <div class="workspace-approval-actions">
           <button type="button" @click="answerProjectRead(false)">拒绝</button>
           <button type="button" @click="answerProjectRead(true)">允许本轮读取</button>
+        </div>
+      </section>
+      <section v-if="pendingArtifactSave" class="workspace-approval-panel"
+        role="dialog" aria-modal="false" aria-label="确认保存生成文件">
+        <strong>将生成文件保存到当前项目？</strong>
+        <p>位置：{{ currentProject?.working_path || currentProject?.path }} / {{ pendingArtifactSave.path }}</p>
+        <p>用途：{{ pendingArtifactSave.purpose }}</p>
+        <p>权限风险：{{ pendingArtifactSave.assessment.score }}/10 · {{ pendingArtifactSave.assessment.reason }}</p>
+        <p v-if="pendingArtifactSave.assessment.score >= 7" role="alert">高风险警告：请核对目标项目及文件名。</p>
+        <div class="workspace-approval-actions">
+          <button type="button" @click="answerArtifactSave(false)">不保存</button>
+          <button type="button" @click="answerArtifactSave(true)">允许保存一次</button>
         </div>
       </section>
       <section v-if="pendingWorkspaceAction" class="workspace-approval-panel"
@@ -1776,7 +1782,7 @@ onUnmounted(() => clearTimeout(copyTimer))
           评分失败：{{ pendingWorkspaceAction.assessmentError }}
           <button type="button" @click="assessPendingWorkspaceAction(pendingWorkspaceAction)">重试评分</button>
         </p>
-        <p>位置：{{ currentProject?.path || workspaceFolder }} / {{ pendingWorkspaceAction.arguments.path }}</p>
+        <p>位置：{{ currentProject?.working_path || currentProject?.path }} / {{ pendingWorkspaceAction.arguments.path }}</p>
         <p v-if="pendingWorkspaceAction.operation === 'search'">搜索文字：{{ pendingWorkspaceAction.arguments.query }}</p>
         <p v-if="pendingWorkspaceAction.arguments.destination">目标：{{ pendingWorkspaceAction.arguments.destination }}</p>
         <p v-if="pendingWorkspaceAction.operation === 'run'">

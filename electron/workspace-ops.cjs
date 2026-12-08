@@ -1,4 +1,4 @@
-const { readdir, lstat, readFile, writeFile, mkdir, rename, cp } = require('node:fs/promises')
+const { readdir, lstat, readFile, writeFile, mkdir, rename, cp, open } = require('node:fs/promises')
 const { resolve, relative, isAbsolute, sep, dirname, basename, join } = require('node:path')
 const { randomUUID, createHash } = require('node:crypto')
 const { validPart } = require('./project-files.cjs')
@@ -66,33 +66,59 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
       'build', '.agent-trash', '__pycache__'])
     const matches = []
     let checked = 0
+    let checkedBytes = 0
+    let visited = 0
     let truncated = false
     const needle = args.query.toLocaleLowerCase()
     // 只扫描普通文本文件，限制目录规模与单文件大小；返回行号便于继续逐段 read。
     async function walk(directory) {
-      if (checked >= 500 || matches.length >= 40) { truncated = true; return }
-      for (const entry of await readdir(directory, { withFileTypes: true })) {
-        if (entry.name.startsWith('.') || skipped.has(entry.name)) continue
+      if (checked >= 5000 || checkedBytes >= 240 * 1024 * 1024 || matches.length >= 60
+          || visited >= 30000) { truncated = true; return }
+      let entries
+      try { entries = await readdir(directory, { withFileTypes: true }) }
+      catch (error) {
+        if (['EACCES', 'EPERM', 'ENOENT', 'ENOTDIR'].includes(error.code)) { truncated = true; return }
+        throw error
+      }
+      for (const entry of entries) {
+        if (++visited > 30000) { truncated = true; return }
+        if (checked >= 5000 || checkedBytes >= 240 * 1024 * 1024 || matches.length >= 60) {
+          truncated = true; return
+        }
+        if (entry.name.startsWith('.') || skipped.has(entry.name.toLowerCase())) continue
         const child = join(directory, entry.name)
         if (entry.isDirectory()) { await walk(child); continue }
         if (!entry.isFile()) continue
         if (!/\.(?:py|js|cjs|mjs|ts|tsx|jsx|vue|json|md|txt|html|css|scss|yml|yaml|toml|ini|sh|ps1)$/i.test(entry.name)) continue
         checked += 1
-        const file = await lstat(child)
-        if (file.size > 200_000) continue
-        const content = await readFile(child, 'utf8')
+        let file
+        try { file = await lstat(child) }
+        catch (error) {
+          if (['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) { truncated = true; continue }
+          throw error
+        }
+        if (file.size > 1_000_000) continue
+        if (checkedBytes + file.size > 240 * 1024 * 1024) { truncated = true; return }
+        checkedBytes += file.size
+        let content
+        try { content = await readFile(child, 'utf8') }
+        catch (error) {
+          if (['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) { truncated = true; continue }
+          throw error
+        }
         const lines = content.split(/\r?\n/)
         for (let index = 0; index < lines.length; index++) {
           if (!lines[index].toLocaleLowerCase().includes(needle)) continue
           matches.push({ path: relative(root, child).split(sep).join('/'),
             line: index + 1, preview: lines[index].slice(0, 240) })
-          if (matches.length >= 40) { truncated = true; break }
+          if (matches.length >= 60) { truncated = true; break }
         }
         if (truncated) return
       }
     }
     await walk(path)
-    return { path: args.path, query: args.query, checked_files: checked, matches, truncated }
+    return { path: args.path, query: args.query, checked_files: checked,
+      checked_bytes: checkedBytes, matches, truncated }
   }
   if (operation === 'list') {
     if (!info?.isDirectory()) throw new Error('目录不存在')
@@ -103,7 +129,41 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
     })), truncated: entries.length > 200 }
   }
   if (operation === 'read') {
-    if (!info?.isFile() || info.size > 5_000_000) throw new Error('只能读取不超过 5 MB 的普通文件')
+    if (!info?.isFile() || info.size > 240 * 1024 * 1024) {
+      throw new Error('只能分段读取不超过 240 MB 的普通文件')
+    }
+    if (!Number.isInteger(args.offset ?? 0) || (args.offset ?? 0) < 0) {
+      throw new Error('读取偏移量无效')
+    }
+    // 大文件只读取本次需要的一小段，不把 240 MB 一次装入内存或发送给模型。
+    if (info.size > 5_000_000) {
+      const offset = args.offset || 0
+      if (offset > info.size) throw new Error('读取偏移量超出文件大小')
+      const handle = await open(path, 'r')
+      let bytesRead, bytes
+      try {
+        bytes = Buffer.alloc(Math.min(8000, info.size - offset))
+        ;({ bytesRead } = await handle.read(bytes, 0, bytes.length, offset))
+      } finally { await handle.close() }
+      bytes = bytes.subarray(0, bytesRead)
+      let content, encoding = 'utf-8', consumed = bytesRead
+      for (let trim = 0; trim <= 3; trim++) {
+        if (bytesRead - trim <= 0) break
+        try {
+          content = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, bytesRead - trim))
+          consumed = bytesRead - trim
+          break
+        } catch { /* 末尾可能截断了 UTF-8 字符，最多回退 3 字节 */ }
+      }
+      if (content === undefined) {
+        content = bytes.toString('base64')
+        encoding = 'base64'
+      }
+      return { path: args.path, encoding, content,
+        next_offset: offset + consumed < info.size ? offset + consumed : null,
+        offset_unit: 'byte', size: info.size, sha256: null,
+        note: '大文件按字节分段读取；不能直接用 write 覆盖，请缩小改动范围。' }
+    }
     const bytes = await readFile(path)
     let content, encoding, chunkSize
     try {

@@ -129,19 +129,40 @@ func memoryExcerpt(content, query string, terms []string) string {
 
 // 隔离检索直接查当前聊天已保存的旧消息；不复制别的聊天，也不索引失败轮次。
 func (s *Store) isolatedMemoryHits(ctx context.Context, chatID string, beforeID int64, query string, recentOnly bool) ([]memoryHit, error) {
+	terms := memoryTerms(query)
 	statement := "SELECT id,role,content FROM messages WHERE conversation_id=? AND failed=0"
 	args := []any{chatID}
-	if beforeID > 0 {
-		statement += " AND id<?"
-		args = append(args, beforeID)
+	if query != "" {
+		if len(terms) == 0 {
+			return []memoryHit{}, nil
+		}
+		if err := s.syncMemoryIndex(ctx); err != nil {
+			return nil, err
+		}
+		statement = `SELECT m.id,m.role,m.content FROM memory_index i
+			JOIN messages m ON m.id=i.message_id
+			WHERE i.conversation_id=? AND m.failed=0 AND i.term IN (` +
+			strings.TrimSuffix(strings.Repeat("?,", len(terms)), ",") + `)`
+		for _, term := range terms {
+			args = append(args, term)
+		}
+		if beforeID > 0 {
+			statement += " AND m.id<?"
+			args = append(args, beforeID)
+		}
+		statement += " GROUP BY m.id ORDER BY COUNT(*) DESC,m.id DESC LIMIT 200"
+	} else {
+		if beforeID > 0 {
+			statement += " AND id<?"
+			args = append(args, beforeID)
+		}
+		statement += " ORDER BY id DESC LIMIT 5000"
 	}
-	statement += " ORDER BY id DESC LIMIT 5000"
 	rows, err := s.db.QueryContext(ctx, statement, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	terms := memoryTerms(query)
 	hits := []memoryHit{}
 	for rows.Next() {
 		var hit memoryHit
@@ -273,6 +294,29 @@ func (s *Store) approvedMemoryContext(ctx context.Context, chat *Conversation, q
 		return "", err
 	}
 	return string(raw), nil
+}
+
+// 按关键词先查“目录”（当前聊天旧消息和已开启的通开记忆），只取最相关的短片段。
+// 这样长历史不会整本发送给模型，且隔离记忆不会跨聊天。
+func (s *Store) automaticMemoryContext(ctx context.Context, chat *Conversation, query string) (string, error) {
+	items, err := s.previewMemories(ctx, chat, query)
+	if err != nil {
+		return "", err
+	}
+	if len(items) == 0 {
+		return "", nil
+	}
+	type selectedItem struct {
+		Scope   string `json:"scope"`
+		Role    string `json:"role,omitempty"`
+		Content string `json:"content"`
+	}
+	selected := make([]selectedItem, 0, len(items))
+	for _, item := range items {
+		selected = append(selected, selectedItem{Scope: item.Scope, Role: item.Role, Content: item.Content})
+	}
+	raw, err := json.Marshal(selected)
+	return string(raw), err
 }
 
 // 这里只在本机预览，不向模型发送；调用者须在界面上逐项确认。

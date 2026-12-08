@@ -6,7 +6,9 @@ const { join, resolve } = require('node:path')
 const root = resolve(__dirname, '..')
 const output = join(root, 'dist', 'agent-backend')
 mkdirSync(output, { recursive: true })
-const result = spawnSync('go', ['build', '-o', join(output, 'agent-backend.exe'), '.'], {
+// 去掉调试符号和本机源码路径；运行能力保持不变，减小安装包负担。
+const result = spawnSync('go', ['build', '-trimpath', '-ldflags=-s -w',
+  '-o', join(output, 'agent-backend.exe'), '.'], {
   cwd: join(root, 'backend-go'),
   stdio: 'inherit',
   windowsHide: true,

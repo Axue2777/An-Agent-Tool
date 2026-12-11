@@ -31,6 +31,7 @@ func checkedWorkspaceArgs(args map[string]json.RawMessage) (string, error) {
 		return "", errors.New("文件操作需要简短用途")
 	}
 	allowed := map[string][]string{
+		"find_project": {"query"}, "select_project": {}, "create_project_folder": {},
 		"list": {}, "search": {"query"}, "read": {"offset"}, "write": {"content", "expected_sha256"},
 		"mkdir": {}, "move": {"destination"}, "copy": {"destination"}, "delete": {},
 		"save_artifact": {"artifact_url"}, "run": {"runtime", "run_action", "entry"},
@@ -50,7 +51,7 @@ func checkedWorkspaceArgs(args map[string]json.RawMessage) (string, error) {
 		}
 	}
 	switch operation {
-	case "search":
+	case "search", "find_project":
 		query, ok := textArg(args, "query")
 		if !ok || len([]rune(strings.TrimSpace(query))) < 1 || len([]rune(query)) > 120 {
 			return "", errors.New("搜索文字无效")

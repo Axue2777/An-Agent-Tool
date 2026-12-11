@@ -1,5 +1,6 @@
 // 本地规则为权限评分设下限；模型只能提高分数，不能放宽危险操作。
 const floors = Object.freeze({
+  find_project: 3, select_project: 9, create_project_folder: 9,
   list: 2, search: 3, read: 3, mkdir: 4, write: 6, copy: 6,
   move: 9, delete: 9, save_artifact: 6, run: 9, terminal: 9,
 })
@@ -40,7 +41,7 @@ function classifyAction(args) {
 
 function finalRating(classified, modelRating) {
   if (!Number.isInteger(modelRating?.score) || modelRating.score < 0 || modelRating.score > 10) {
-    return { score: 10, reason: 'AI 评分不可用，按最高风险处理', available: false }
+    return { score: 10, reason: 'AI 评分失败，请确认是否允许本次操作', available: false }
   }
   return {
     score: Math.max(classified.floor, modelRating.score),

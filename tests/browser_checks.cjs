@@ -9,7 +9,7 @@ const root = path.resolve(__dirname, '..')
 const artifacts = path.join(__dirname, '_artifacts')
 const A = '11111111-1111-4111-8111-111111111111'
 const B = '22222222-2222-4222-8222-222222222222'
-let chats, mode, settingsProvider, requests, pending, server, browser, sharedMemories
+let chats, mode, settingsProvider, requests, pending, server, browser, sharedMemories, usageLimit
 const checks = []
 const runtimeErrors = []
 const body = '# Vue 学习\n\n**重点内容**\n\n| 名称 | 说明 |\n| --- | --- |\n| computed | 缓存 |\n\n' +
@@ -33,6 +33,7 @@ function reset() {
   requests = []
   pending = null
   sharedMemories = []
+  usageLimit = 0
 }
 async function readBody(req) {
   const parts = []
@@ -49,6 +50,15 @@ function event(res, data) { res.write('data: ' + JSON.stringify(data) + '\n\n') 
 async function handle(req, res) {
   const url = new URL(req.url, 'http://localhost')
   const parts = url.pathname.split('/').filter(Boolean)
+  if (url.pathname === '/chat/usage' && req.method === 'GET') {
+    return json(res, { today_tokens: 50, daily_token_limit: usageLimit,
+      models: [{ provider: 'deepseek', model: 'deepseek-chat', prompt_tokens: 35,
+        completion_tokens: 15, has_estimates: false }] })
+  }
+  if (url.pathname === '/chat/usage/limit' && req.method === 'POST') {
+    usageLimit = JSON.parse((await readBody(req)).toString()).daily_token_limit
+    return json(res, { daily_token_limit: usageLimit })
+  }
   if (url.pathname === '/chat/settings' && req.method === 'GET') {
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.end(JSON.stringify({
@@ -292,6 +302,11 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
       assessWorkspaceAction: async (chatId, args, taskId) => {
         // Electron IPC 会结构化克隆参数；Vue 的响应式 Proxy 在这里会直接报 DataCloneError。
         args = structuredClone(args)
+        if (window.__forceScoringFailure) {
+          return { id: `${taskId}:${args.path}`, score: 10, available: false,
+            reason: 'AI 评分失败，请确认是否允许本次操作', mode: window.__permissionMode,
+            requires_approval: true }
+        }
         const score = Number.isInteger(window.__forcePermissionScore)
           ? window.__forcePermissionScore
           : ['run', 'terminal', 'delete', 'move'].includes(args.operation) ? 9 : 5
@@ -312,6 +327,13 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
       chooseProject: async chatId => { window.__testProjects[chatId] = {
         path: 'D:\\WorkFiles\\demo', name: 'demo' }
         return { canceled: false, ...window.__testProjects[chatId] } },
+      findWorkspaces: async () => ({ candidates: [{ token: 'found-test', name: 'Vue商店',
+        path: 'D:\\Projects\\Vue商店', markers: ['package.json'] }], truncated: false }),
+      bindFoundWorkspace: async (chatId, token) => {
+        if (token !== 'found-test') throw new Error('候选目录已失效')
+        window.__testProjects[chatId] = { path: 'D:\\Projects\\Vue商店', name: 'Vue商店' }
+        return { canceled: false, ...window.__testProjects[chatId] }
+      },
       getProject: async chatId => window.__testProjects[chatId] || null,
       clearProject: async chatId => { delete window.__testProjects[chatId]; return { cleared: true } },
       listProjectCheckpoints: async () => [],
@@ -351,11 +373,11 @@ async function pageFor(origin, viewport = { width: 1440, height: 900 }, provider
   page.on('pageerror', error => runtimeErrors.push(error.message))
   await page.goto(origin)
   await page.locator('.composer-editor').waitFor()
-  await page.waitForFunction(() => !document.querySelector('.composer-editor').disabled)
+  await page.waitForFunction(() => document.querySelector('.composer-editor')?.disabled === false)
   return { page, context }
 }
 async function done(page) {
-  await page.waitForFunction(() => !document.querySelector('.composer-editor').disabled)
+  await page.waitForFunction(() => document.querySelector('.composer-editor')?.disabled === false)
 }
 async function fixture(origin, fn, viewport, provider, desktop = false) {
   const { page, context } = await pageFor(origin, viewport, provider, desktop)
@@ -436,6 +458,23 @@ async function run() {
     await page.getByRole('button', { name: 'Vue 学习', exact: true }).click(); await done(page)
     await page.getByText('项目：D:\\WorkFiles\\demo', { exact: true }).waitFor()
   }, undefined, 'zhipu', true))
+  await check('可按需求寻找工作区并绑定到当前聊天', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '项目与文件' }).click()
+    const panel = page.getByRole('dialog', { name: '项目与文件' })
+    await panel.getByRole('textbox', { name: '工作区线索' }).fill('Vue商店')
+    await panel.getByRole('button', { name: '查找候选目录' }).click()
+    await panel.getByRole('button', { name: '选用此目录' }).click()
+    await page.getByText('当前文件夹：D:\\Projects\\Vue商店').waitFor()
+  }, undefined, 'zhipu', true))
+  await check('API 用量可查看并设置每日上限', () => fixture(origin, async page => {
+    await page.getByRole('button', { name: '用量' }).click()
+    const panel = page.getByRole('dialog', { name: 'API 用量' })
+    await panel.getByText('50', { exact: true }).waitFor()
+    await panel.getByRole('spinbutton', { name: '每日 token 上限（0 为不限制）' }).fill('200')
+    await panel.getByRole('button', { name: '保存上限' }).click()
+    await panel.getByText('每日上限已保存。达到上限后，新聊天请求会暂停。').waitFor()
+    assert.equal(usageLimit, 200)
+  }))
   await check('背景颜色和照片透明度可调', () => fixture(origin, async page => {
     await page.getByRole('button', { name: '主题' }).click()
     const panel = page.getByRole('dialog', { name: '主题设置' })
@@ -763,6 +802,61 @@ async function run() {
     await done(page)
     assert.equal((await page.evaluate(() => window.__workspaceActions))[1].approved, true)
   }, undefined, 'zhipu', true))
+  await check('评分失败时不自动操作，直接询问用户是否允许', () => fixture(origin, async page => {
+    mode = 'workspace'
+    await page.getByRole('button', { name: '项目与文件' }).click()
+    const panel = page.getByRole('dialog', { name: '项目与文件' })
+    await panel.getByRole('button', { name: '选择工作项目文件夹' }).click()
+    await panel.getByLabel('Agent 文件权限模式').selectOption('auto')
+    await panel.getByRole('button', { name: '完成' }).click()
+    await page.evaluate(() => { window.__forceScoringFailure = true })
+    await page.locator('.composer-editor').fill('读取并修改文件')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    const projectApproval = page.getByRole('dialog', { name: '确认读取项目' })
+    await projectApproval.getByText('评分失败，无法判断实际风险', { exact: false }).waitFor()
+    assert.equal((await page.evaluate(() => window.__projectReads)).length, 0)
+    await projectApproval.getByRole('button', { name: '允许本轮读取' }).click()
+    const approval = page.getByRole('dialog', { name: '确认文件操作' })
+    await approval.getByText('评分失败，无法判断实际风险', { exact: false }).waitFor()
+    assert.equal((await page.evaluate(() => window.__workspaceActions)).length, 0)
+    await approval.getByRole('button', { name: '允许本次操作' }).click()
+    await done(page)
+    assert.equal((await page.evaluate(() => window.__workspaceActions))[0].approved, true)
+  }, undefined, 'zhipu', true))
+  await check('拒绝项目读取后仍回答，但不再访问或自动保存到该项目', () => fixture(origin, async page => {
+    mode = 'artifact_only'
+    await page.getByRole('button', { name: '项目与文件' }).click()
+    const panel = page.getByRole('dialog', { name: '项目与文件' })
+    await panel.getByRole('button', { name: '选择工作项目文件夹' }).click()
+    await panel.getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('分析项目并给我其他办法')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('dialog', { name: '确认读取项目' })
+      .getByRole('button', { name: '拒绝' }).click()
+    await done(page)
+    assert.equal(requests.at(-1).project_read_denied, true)
+    assert.equal(requests.at(-1).workspace_enabled, false)
+    assert.equal((await page.evaluate(() => window.__projectReads)).length, 0)
+    assert.equal((await page.evaluate(() => window.__workspaceActions)).length, 0)
+  }, undefined, 'zhipu', true))
+  await check('拒绝文件操作后不执行，并把拒绝结果交给 Agent', () => fixture(origin, async page => {
+    mode = 'workspace'
+    await page.getByRole('button', { name: '项目与文件' }).click()
+    const panel = page.getByRole('dialog', { name: '项目与文件' })
+    await panel.getByRole('button', { name: '选择工作项目文件夹' }).click()
+    await panel.getByRole('button', { name: '完成' }).click()
+    await page.locator('.composer-editor').fill('生成文件')
+    await page.getByRole('button', { name: '发送', exact: true }).click()
+    await page.getByRole('dialog', { name: '确认读取项目' })
+      .getByRole('button', { name: '允许本轮读取' }).click()
+    await page.getByRole('dialog', { name: '确认文件操作' })
+      .getByRole('button', { name: '拒绝' }).click()
+    await done(page)
+    assert.equal((await page.evaluate(() => window.__workspaceActions)).length, 0)
+    const rejected = requests.find(item => item.workspace_result)?.workspace_result
+    assert.equal(rejected.code, 'user_denied')
+    assert.equal(rejected.executed, false)
+  }, undefined, 'zhipu', true))
   await check('生成文件自动保存到当前聊天项目', () => fixture(origin, async page => {
     mode = 'artifact_only'
     await page.getByRole('button', { name: '项目与文件' }).click()
@@ -808,7 +902,9 @@ async function run() {
     const approval = page.getByRole('dialog', { name: '确认读取项目' })
     await approval.waitFor()
     await approval.getByRole('button', { name: '拒绝' }).click()
+    await done(page)
     assert.equal(await page.evaluate(() => window.__projectReads.length), 0)
+    await page.locator('.composer-editor').fill('检查项目代码')
     await page.getByRole('button', { name: '发送', exact: true }).click()
     await approval.getByRole('button', { name: '允许本轮读取' }).click()
     await done(page)

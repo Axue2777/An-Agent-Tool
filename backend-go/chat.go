@@ -21,10 +21,13 @@ type chatInput struct {
 	AttachmentIDs     []string          `json:"attachment_ids"`
 	ProjectContext    json.RawMessage   `json:"project_context"`
 	WorkspaceEnabled  bool              `json:"workspace_enabled"`
+	ProjectReadDenied bool              `json:"project_read_denied"`
+	AllowedDrive      string            `json:"allowed_drive"`
 	DevelopmentTaskID string            `json:"development_task_id"`
 	DevelopmentPlan   string            `json:"-"`
 	SkillContext      string            `json:"-"`
 	PreviousAttempt   json.RawMessage   `json:"-"`
+	RunID             string            `json:"-"`
 	ApprovedMemories  approvedMemoryIDs `json:"approved_memories"`
 	RetrievedMemory   string            `json:"-"`
 }
@@ -61,6 +64,9 @@ func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string
 	}
 	if input.ConversationID != "" && !uuidPattern.MatchString(input.ConversationID) {
 		return input, Settings{}, 422, "聊天编号无效"
+	}
+	if input.AllowedDrive != "" && (len(input.AllowedDrive) != 3 || input.AllowedDrive[0] < 'A' || input.AllowedDrive[0] > 'Z' || input.AllowedDrive[1:] != ":\\") {
+		return input, Settings{}, 422, "允许磁盘格式无效"
 	}
 	if input.DevelopmentTaskID != "" {
 		if !uuidPattern.MatchString(input.DevelopmentTaskID) || input.ConversationID == "" {
@@ -103,12 +109,25 @@ func (s *Server) validateChat(r *http.Request) (chatInput, Settings, int, string
 	if config.chatKey() == "" {
 		return input, config, 422, "请先在 API 设置中填写当前聊天服务的密钥。"
 	}
+	limit, err := s.store.tokenLimit(r.Context())
+	if err != nil {
+		return input, config, 500, "读取用量限制失败"
+	}
+	if limit > 0 {
+		used, err := s.store.dailyTokenTotal(r.Context())
+		if err != nil {
+			return input, config, 500, "读取今日用量失败"
+		}
+		if used >= limit {
+			return input, config, 429, "已达到你设置的每日 token 上限，可在用量面板调整"
+		}
+	}
 	search := true
 	if input.WebSearch != nil {
 		search = *input.WebSearch
 	}
-	if search && config.SearchEnabled && config.Keys["zhipu_key"] == "" {
-		return input, config, 422, "请配置智谱密钥，或关闭联网搜索"
+	if search && config.SearchEnabled && config.searchKey() == "" {
+		return input, config, 422, "请配置当前搜索服务密钥，或关闭联网搜索"
 	}
 	if input.ConversationID == "" {
 		if !input.ApprovedMemories.empty() {
@@ -195,6 +214,19 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 	if err != nil {
 		return result, err
 	}
+	runID := taskID
+	if runID == "" {
+		runID, err = newUUID()
+		if err != nil {
+			return result, err
+		}
+	}
+	if err := s.store.beginRun(ctx, runID, chatID, messageID); err != nil {
+		return result, err
+	}
+	input.RunID = runID
+	runStatus, runError := "failed", "任务未完成"
+	defer func() { s.store.finishRun(context.Background(), runID, runStatus, runError) }()
 	if err := s.appendRecord(chatID, "用户", text); err != nil {
 		_ = s.store.failUserTurn(context.Background(), messageID, "Markdown 记录写入失败")
 		return result, err
@@ -217,11 +249,13 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 		input.PreviousAttempt = raw
 	}
 	modelResult, steps, err := s.runAgent(ctx, history, input, chat, config, chatID, result.OutputFormat, taskID, emit)
+	s.store.recordUsage(context.Background(), chatID, config.Provider, config.modelName(), modelResult.Usage)
 	for _, step := range steps {
 		result.ToolSteps = append(result.ToolSteps, step)
 	}
 	if err != nil {
 		if errors.Is(ctx.Err(), context.Canceled) {
+			runStatus, runError = "stopped", "用户停止本轮执行"
 			s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "stopped", "用户停止本轮执行", map[string]any{})
 			if modelResult.Reply != "" {
 				_ = s.appendRecord(chatID, "助手（已停止，内容不完整）", modelResult.Reply)
@@ -232,6 +266,7 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 			return result, context.Canceled
 		}
 		_ = s.store.failUserTurn(context.Background(), messageID, modelError(err, config))
+		runError = modelError(err, config)
 		s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "failed", "本轮执行失败", map[string]any{})
 		_ = s.appendRecord(chatID, "错误", "Agent 执行失败")
 		return result, err
@@ -258,6 +293,9 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 	if err := s.store.saveAssistantWithSteps(ctx, chatID, result.Reply, result.Reasoning, config.Provider, config.modelName(), result.OutputFormat, steps, toolFailed); err != nil {
 		return result, err
 	}
+	if toolFailed {
+		runError = "工具调用失败"
+	}
 	if result.Reasoning != "" {
 		if err := s.appendRecord(chatID, "思考过程", result.Reasoning); err != nil {
 			return result, err
@@ -267,6 +305,9 @@ func (s *Server) runChat(ctx context.Context, input chatInput, config Settings, 
 		return result, err
 	}
 	s.store.recordDevEvent(context.Background(), input.DevelopmentTaskID, "run_done", "本轮回答已完成", map[string]any{"tool_count": len(steps)})
+	if !toolFailed {
+		runStatus, runError = "done", ""
+	}
 	return result, nil
 }
 func (s *Server) plainChat(w http.ResponseWriter, r *http.Request) {

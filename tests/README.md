@@ -12,7 +12,7 @@ $env:GOMAXPROCS='2'
 go test -p 1 ./...
 go vet -p 1 ./...
 Pop-Location
-node --test tests/test_chat_stream.mjs tests/test_electron_security.cjs tests/test_permission_policy.cjs tests/test_project_workflow.cjs tests/test_dev_workspace.cjs tests/test_workspace_ops.cjs tests/test_project_runner.cjs tests/test_terminal_runner.cjs
+node --test tests/test_chat_stream.mjs tests/test_electron_security.cjs tests/test_permission_policy.cjs tests/test_project_workflow.cjs tests/test_dev_workspace.cjs tests/test_workspace_ops.cjs tests/test_project_runner.cjs tests/test_terminal_runner.cjs tests/test_workspace_discovery.cjs tests/test_file_formats.cjs tests/test_drive_discovery.cjs tests/test_drive_scope.cjs
 node tests/browser_checks.cjs
 ```
 

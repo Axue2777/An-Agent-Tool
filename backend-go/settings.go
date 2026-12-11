@@ -35,19 +35,20 @@ var (
 )
 
 type Settings struct {
-	Revision      string            `json:"revision"`
-	Provider      string            `json:"provider"`
-	DeepSeekModel string            `json:"deepseek_model"`
-	ZhipuModel    string            `json:"zhipu_model"`
-	QwenModel     string            `json:"qwen_model"`
-	OpenAIModel   string            `json:"openai_model"`
-	GeminiModel   string            `json:"gemini_model"`
-	CustomModel   string            `json:"custom_model"`
-	QwenBaseURL   string            `json:"qwen_base_url"`
-	CustomBaseURL string            `json:"custom_base_url"`
-	SearchEnabled bool              `json:"search_enabled"`
-	ShareChatKey  bool              `json:"share_chat_key"`
-	Keys          map[string]string `json:"-"`
+	Revision        string            `json:"revision"`
+	Provider        string            `json:"provider"`
+	DeepSeekModel   string            `json:"deepseek_model"`
+	ZhipuModel      string            `json:"zhipu_model"`
+	QwenModel       string            `json:"qwen_model"`
+	OpenAIModel     string            `json:"openai_model"`
+	GeminiModel     string            `json:"gemini_model"`
+	CustomModel     string            `json:"custom_model"`
+	QwenBaseURL     string            `json:"qwen_base_url"`
+	CustomBaseURL   string            `json:"custom_base_url"`
+	SearchEnabled   bool              `json:"search_enabled"`
+	FallbackEnabled bool              `json:"fallback_enabled"`
+	ShareChatKey    bool              `json:"share_chat_key"`
+	Keys            map[string]string `json:"-"`
 }
 
 func defaultSettings() Settings {
@@ -75,6 +76,41 @@ func (s Settings) modelName() string {
 	}
 }
 func (s Settings) chatKey() string { return s.Keys[s.Provider+"_key"] }
+
+// 先选当前服务商已接入的能力；跨服务商调用必须由用户主动开启。
+func (s Settings) capabilityProvider(capability string) string {
+	switch capability {
+	case "search":
+		if s.Provider == "deepseek" && s.Keys["deepseek_key"] != "" {
+			return "deepseek"
+		}
+		if s.Provider == "zhipu" && s.Keys["zhipu_key"] != "" {
+			return "zhipu"
+		}
+	case "vision":
+		if s.Provider != "custom" && s.chatKey() != "" {
+			return s.Provider
+		}
+	case "image":
+		if s.Provider == "zhipu" && s.Keys["zhipu_key"] != "" {
+			return "zhipu"
+		}
+	}
+	if s.FallbackEnabled && s.Keys["zhipu_key"] != "" {
+		return "zhipu"
+	}
+	return ""
+}
+
+func (s Settings) searchKey() string {
+	if s.capabilityProvider("search") == "deepseek" {
+		return s.Keys["deepseek_key"]
+	}
+	if s.capabilityProvider("search") == "zhipu" {
+		return s.Keys["zhipu_key"]
+	}
+	return ""
+}
 func (s Settings) chatURL() string {
 	if s.Provider == "qwen" {
 		return s.QwenBaseURL
@@ -89,7 +125,10 @@ func (s Settings) public() map[string]any {
 	raw, _ := json.Marshal(s)
 	_ = json.Unmarshal(raw, &data)
 	data["chat_configured"] = s.chatKey() != ""
-	data["search_configured"] = s.Keys["zhipu_key"] != ""
+	data["search_configured"] = s.searchKey() != ""
+	data["search_provider"] = s.capabilityProvider("search")
+	data["vision_provider"] = s.capabilityProvider("vision")
+	data["image_provider"] = s.capabilityProvider("image")
 	data["share_chat_key"] = s.Provider == "zhipu"
 	for _, name := range keyFields {
 		data["has_"+name] = s.Keys[name] != ""
@@ -118,7 +157,7 @@ func (service *settingsService) load() (Settings, error) {
 		config.Keys["qwen_key"] = strings.TrimSpace(os.Getenv("DASHSCOPE_API_KEY"))
 		config.Keys["openai_key"] = strings.TrimSpace(os.Getenv("OPENAI_API_KEY"))
 		config.Keys["gemini_key"] = strings.TrimSpace(os.Getenv("GEMINI_API_KEY"))
-		config.SearchEnabled = config.Keys["zhipu_key"] != ""
+		config.SearchEnabled = config.searchKey() != ""
 	}
 	if config.Keys == nil {
 		config.Keys = map[string]string{}
@@ -182,7 +221,7 @@ func (service *settingsService) save(payload map[string]json.RawMessage) (Settin
 	if err != nil {
 		return current, 503, err
 	}
-	allowed := map[string]bool{"revision": true, "provider": true, "qwen_base_url": true, "custom_base_url": true, "search_enabled": true, "share_chat_key": true}
+	allowed := map[string]bool{"revision": true, "provider": true, "qwen_base_url": true, "custom_base_url": true, "search_enabled": true, "fallback_enabled": true, "share_chat_key": true}
 	for _, name := range modelFields {
 		allowed[name] = true
 	}
@@ -368,11 +407,11 @@ func (s *Server) testSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if input.Kind == "search" {
-		if !config.SearchEnabled || config.Keys["zhipu_key"] == "" {
-			sendError(w, 422, "请开启搜索并配置智谱密钥。")
+		if !config.SearchEnabled || config.searchKey() == "" {
+			sendError(w, 422, "请开启搜索并配置当前搜索服务的密钥。")
 			return
 		}
-		result := searchWeb(r.Context(), "Vue 官方文档", config.Keys["zhipu_key"], "https://open.bigmodel.cn/api/paas/v4/web_search")
+		result := searchForProvider(r.Context(), "Vue 官方文档", config)
 		if failedToolResult(result) {
 			detail, _ := result["error"].(string)
 			sendError(w, 502, detail)

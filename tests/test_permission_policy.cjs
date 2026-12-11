@@ -29,6 +29,7 @@ test('模型低分不能覆盖本地危险操作下限', () => {
 test('评分服务失败时按十分处理', () => {
   const read = classifyAction({ operation: 'read', path: 'notes.md' })
   assert.deepEqual(finalRating(read, null), {
-    score: 10, reason: 'AI 评分不可用，按最高风险处理', available: false,
+    score: 10, reason: 'AI 评分失败，请确认是否允许本次操作', available: false,
   })
+  assert.equal(needsApproval('auto', finalRating(read, null).score), true)
 })

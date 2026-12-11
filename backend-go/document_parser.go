@@ -19,20 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
 
 	"github.com/klippa-app/go-pdfium/requests"
 	"github.com/klippa-app/go-pdfium/webassembly"
 	pdf "github.com/ledongthuc/pdf"
 	"github.com/xuri/excelize/v2"
 )
-
-var documentSuffixes = map[string]bool{
-	".txt": true, ".md": true, ".csv": true, ".json": true, ".py": true, ".js": true,
-	".ts": true, ".vue": true, ".html": true, ".css": true, ".xml": true,
-	".yaml": true, ".yml": true, ".sql": true, ".pdf": true, ".docx": true,
-	".xlsx": true, ".pptx": true, ".png": true, ".jpg": true, ".jpeg": true,
-}
 
 func officeArchive(content []byte) (*zip.Reader, error) {
 	archive, err := zip.NewReader(bytes.NewReader(content), int64(len(content)))
@@ -101,16 +93,7 @@ func xmlText(content []byte, textTag, paragraphTag string) (string, error) {
 	return strings.TrimSpace(out.String()), nil
 }
 func parseDocument(content []byte, suffix string) (string, error) {
-	if !documentSuffixes[suffix] {
-		return "", errors.New("不支持的文件格式")
-	}
-	if textExtensions[suffix] {
-		content = bytes.TrimPrefix(content, []byte{0xef, 0xbb, 0xbf})
-		if !utf8.Valid(content) {
-			return "", errors.New("文本文件必须使用 UTF-8 编码")
-		}
-		return string(content), nil
-	}
+	// 已知的文档格式使用专用解析器；其他格式交给安全的文本/归档/二进制预览。
 	if suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg" {
 		return imageOCR(content, suffix)
 	}
@@ -149,6 +132,9 @@ func parseDocument(content []byte, suffix string) (string, error) {
 			}
 		}
 		return strings.Join(parts, string([]byte{10, 10})), nil
+	}
+	if suffix != ".docx" && suffix != ".pptx" && suffix != ".xlsx" {
+		return parseGeneralFile(content, suffix)
 	}
 	archive, err := officeArchive(content)
 	if err != nil {

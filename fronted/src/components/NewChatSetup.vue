@@ -39,7 +39,7 @@ function submit() {
         </label>
         <label>资料库文件（可稍后上传）
           <input type="file" multiple :disabled="busy" @change="selectFiles"
-            accept=".txt,.md,.csv,.json,.py,.js,.ts,.vue,.html,.css,.xml,.yaml,.yml,.sql,.pdf,.docx,.xlsx,.pptx" />
+          />
         </label>
         <p v-if="files.length">已选择 {{ files.length }} 个文件</p>
         <div class="setup-actions">

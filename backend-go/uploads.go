@@ -90,11 +90,7 @@ func (s *Server) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	suffix := strings.ToLower(filepath.Ext(name))
-	if !documentSuffixes[suffix] {
-		sendError(w, 400, "不支持这种文件格式")
-		return
-	}
+	suffix := documentSuffix(name)
 	isImage := suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg"
 	if isImage {
 		info, format, err := image.DecodeConfig(bytes.NewReader(content))
@@ -131,6 +127,12 @@ func (s *Server) uploadAttachment(w http.ResponseWriter, r *http.Request) {
 			sendError(w, 500, "保存图片失败")
 			return
 		}
+	} else {
+		// 保留用户明确上传的原始字节；二进制可按需分段查看，不执行文件。
+		if err := os.WriteFile(filepath.Join(folder, id+".bin"), content, 0600); err != nil {
+			sendError(w, 500, "保存附件原文件失败")
+			return
+		}
 	}
 	if strings.TrimSpace(text) != "" {
 		if err := os.WriteFile(filepath.Join(folder, id+".txt"), []byte(text), 0600); err != nil {
@@ -159,14 +161,14 @@ func (s *Server) uploadKnowledge(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	suffix := strings.ToLower(filepath.Ext(name))
-	if !documentSuffixes[suffix] || suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg" {
+	suffix := documentSuffix(name)
+	if suffix == ".png" || suffix == ".jpg" || suffix == ".jpeg" {
 		sendError(w, 400, "资料库不支持这种文件格式")
 		return
 	}
 	var result map[string]any
 	var err error
-	if suffix == ".csv" {
+	if suffix == ".csv" && inventoryCSV(content) {
 		result, err = s.addInventoryCSV(r.Context(), chatID, name, content)
 	} else {
 		var text string
@@ -181,6 +183,16 @@ func (s *Server) uploadKnowledge(w http.ResponseWriter, r *http.Request) {
 	}
 	_ = s.appendRecord(chatID, "资料库上传", "名称："+name+string([]byte{10, 10})+"类型："+result["kind"].(string)+string([]byte{10, 10})+"编号："+result["id"].(string))
 	sendJSON(w, 201, result)
+}
+
+// 库存模板才按商品库存导入；普通 CSV 作为可检索表格文字处理。
+func inventoryCSV(content []byte) bool {
+	content = bytes.TrimPrefix(content, []byte{0xef, 0xbb, 0xbf})
+	reader := csv.NewReader(bytes.NewReader(content))
+	header, err := reader.Read()
+	return err == nil && len(header) >= 2 &&
+		strings.EqualFold(strings.TrimSpace(header[0]), "product_name") &&
+		strings.EqualFold(strings.TrimSpace(header[1]), "stock")
 }
 func (s *Server) addDocumentKnowledge(ctx context.Context, chatID, name, text string) (map[string]any, error) {
 	runes := []rune(text)

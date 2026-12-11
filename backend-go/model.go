@@ -27,6 +27,7 @@ type modelResult struct {
 	Reply     string
 	Reasoning string
 	ToolCalls []ToolCall
+	Usage     tokenUsage
 }
 type modelStreamer interface {
 	Stream(ctx context.Context, settings Settings, messages []ChatTurn, thinking bool, emit func(map[string]any) error) (modelResult, error)
@@ -44,6 +45,10 @@ func newHTTPModel() *httpModel {
 }
 
 type providerChunk struct {
+	Usage *struct {
+		PromptTokens     int `json:"prompt_tokens"`
+		CompletionTokens int `json:"completion_tokens"`
+	} `json:"usage"`
 	Choices []struct {
 		Delta struct {
 			Content   string `json:"content"`
@@ -133,6 +138,10 @@ func (m *httpModel) StreamTools(ctx context.Context, settings Settings, messages
 		var chunk providerChunk
 		if json.Unmarshal([]byte(data), &chunk) != nil {
 			return out, errors.New("模型流响应格式无效")
+		}
+		if chunk.Usage != nil {
+			out.Usage = tokenUsage{Prompt: chunk.Usage.PromptTokens,
+				Completion: chunk.Usage.CompletionTokens}
 		}
 		for _, choice := range chunk.Choices {
 			if choice.FinishReason != nil {

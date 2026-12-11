@@ -101,7 +101,9 @@ func (okModel) Stream(_ context.Context, _ Settings, _ []ChatTurn, _ bool, _ fun
 func TestSettingsConnectionTestRoute(t *testing.T) {
 	server, cleanup := testServer(t)
 	defer cleanup()
-	server.settings = &settingsService{vault: &memoryVault{values: map[string]string{}}}
+	server.settings = &settingsService{vault: &memoryVault{values: map[string]string{
+		"settings": `{"provider":"deepseek","search_enabled":false}`, "deepseek_key": "test-only",
+	}}}
 	server.model = okModel{}
 	t.Setenv("DEEPSEEK_API_KEY", "test-only")
 	handler := server.routes()

@@ -89,6 +89,12 @@ func (s *Store) migrate() error {
 		"CREATE TABLE IF NOT EXISTS dev_events (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id TEXT NOT NULL, kind TEXT NOT NULL, summary TEXT NOT NULL, detail_json TEXT NOT NULL DEFAULT '{}', created_at TEXT NOT NULL, FOREIGN KEY(task_id) REFERENCES dev_tasks(id) ON DELETE CASCADE)",
 		"CREATE TABLE IF NOT EXISTS agent_skills (id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, instructions TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)",
 		"CREATE TABLE IF NOT EXISTS chat_skills (conversation_id TEXT NOT NULL, skill_id TEXT NOT NULL, PRIMARY KEY(conversation_id,skill_id), FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE, FOREIGN KEY(skill_id) REFERENCES agent_skills(id) ON DELETE CASCADE)",
+		// 每轮操作即时记录，进程异常退出后可以从已完成步骤继续核对。
+		"CREATE TABLE IF NOT EXISTS execution_runs (id TEXT PRIMARY KEY, conversation_id TEXT NOT NULL, user_message_id INTEGER NOT NULL, status TEXT NOT NULL, steps_json TEXT NOT NULL DEFAULT '[]', error TEXT NOT NULL DEFAULT '', started_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)",
+		"CREATE INDEX IF NOT EXISTS idx_execution_runs_chat ON execution_runs(conversation_id,started_at)",
+		"CREATE TABLE IF NOT EXISTS usage_events (id INTEGER PRIMARY KEY AUTOINCREMENT, conversation_id TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL, prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL, estimated INTEGER NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(conversation_id) REFERENCES conversations(id) ON DELETE CASCADE)",
+		"CREATE INDEX IF NOT EXISTS idx_usage_events_time ON usage_events(created_at,provider)",
+		"CREATE TABLE IF NOT EXISTS app_preferences (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 	}
 	for _, statement := range statements {
 		if _, err := s.db.Exec(statement); err != nil {
@@ -124,6 +130,10 @@ func (s *Store) migrate() error {
 				return fmt.Errorf("迁移字段 %s.%s: %w", table, name, err)
 			}
 		}
+	}
+	// 运行中的请求无法跨进程恢复网络连接，但已完成步骤仍可供下一轮核对。
+	if _, err := s.db.Exec("UPDATE execution_runs SET status='interrupted',error='软件在任务完成前关闭',updated_at=? WHERE status='running'", utcNow()); err != nil {
+		return err
 	}
 	return nil
 }

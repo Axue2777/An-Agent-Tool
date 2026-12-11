@@ -79,6 +79,8 @@ test('启动本机项目、返回预览地址，并能停止本次进程', async
     const started = await runner.execute(root, { path: 'demo' }, plan)
     assert.equal(started.running, true)
     assert.match(started.url, /^http:\/\/127\.0\.0\.1:\d+/)
+    assert.equal(runner.previewFor(root).url, started.url)
+    assert.equal(runner.previewFor(join(root, 'unrelated')), null)
     assert.equal(await (await fetch(started.url)).text(), 'ready')
     const status = await runner.execute(root, { path: 'demo' },
       { directory: plan.directory, action: 'status' })
@@ -86,6 +88,7 @@ test('启动本机项目、返回预览地址，并能停止本次进程', async
     const stopped = await runner.execute(root, { path: 'demo' },
       { directory: plan.directory, action: 'stop' })
     assert.equal(stopped.running, false)
+    assert.equal(runner.previewFor(root), null)
   } finally { runner.stopAll() }
 })
 

@@ -21,20 +21,21 @@ import (
 var uuidPattern = regexp.MustCompile("^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 
 type Server struct {
-	store     *Store
-	dataRoot  string
-	staticDir string
-	settings  *settingsService
-	model     modelStreamer
-	taskMu    sync.Mutex
-	draftMu   sync.Mutex
-	pendingMu sync.Mutex
-	pending   map[string]*pendingWorkspace
-	tasks     map[string]*activeTask
+	store       *Store
+	dataRoot    string
+	staticDir   string
+	backupToken string
+	settings    *settingsService
+	model       modelStreamer
+	taskMu      sync.Mutex
+	draftMu     sync.Mutex
+	pendingMu   sync.Mutex
+	pending     map[string]*pendingWorkspace
+	tasks       map[string]*activeTask
 }
 
 func newServer(store *Store, dataRoot, staticDir string) *Server {
-	return &Server{store: store, dataRoot: dataRoot, staticDir: staticDir, settings: &settingsService{vault: defaultVault()}, model: newHTTPModel(), tasks: map[string]*activeTask{}, pending: map[string]*pendingWorkspace{}}
+	return &Server{store: store, dataRoot: dataRoot, staticDir: staticDir, backupToken: os.Getenv("AGENT_BACKUP_TOKEN"), settings: &settingsService{vault: defaultVault()}, model: newHTTPModel(), tasks: map[string]*activeTask{}, pending: map[string]*pendingWorkspace{}}
 }
 
 func (s *Server) routes() http.Handler {
@@ -47,6 +48,10 @@ func (s *Server) routes() http.Handler {
 	router.Get("/chat/settings", s.readSettings)
 	router.Post("/chat/settings", s.writeSettings)
 	router.Post("/chat/settings/test", s.testSettings)
+	router.Get("/chat/usage", s.getUsage)
+	router.Post("/chat/usage/limit", s.setUsageLimit)
+	router.Get("/chat/backup", s.exportBackup)
+	router.Post("/chat/backup/restore", s.stageRestore)
 	router.Post("/chat/permissions/score", s.scorePermission)
 	router.Get("/chat/skills", s.listSkills)
 	router.Post("/chat/skills", s.createSkill)
@@ -63,6 +68,7 @@ func (s *Server) routes() http.Handler {
 		r.Get("/", s.listHistory)
 		r.Post("/", s.createHistory)
 		r.Route("/{conversation_id}", func(r chi.Router) {
+			r.Get("/runs", s.listRuns)
 			r.Get("/skills", s.chatSkills)
 			r.Put("/skills", s.setChatSkills)
 			r.Get("/dev-tasks", s.listDevTasks)

@@ -86,7 +86,7 @@ onMounted(loadFiles)
         <button type="button" :disabled="busy" @click="emit('close')">关闭</button>
       </header>
       <input ref="picker" type="file" multiple :disabled="busy" @change="upload"
-        accept=".txt,.md,.csv,.json,.py,.js,.ts,.vue,.html,.css,.xml,.yaml,.yml,.sql,.pdf,.docx,.xlsx,.pptx" aria-label="添加资料" />
+        aria-label="添加资料" />
       <p v-if="error" role="alert">{{ error }}</p>
       <p v-if="!files.length">暂无资料</p>
       <ul v-else>

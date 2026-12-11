@@ -29,6 +29,15 @@ func (m *scriptedModel) StreamTools(_ context.Context, _ Settings, messages []Ch
 	m.toolCounts = append(m.toolCounts, len(tools))
 	m.mu.Unlock()
 	_ = emit(map[string]any{"type": "round_start"})
+	if round == 2 && m.name == "denied_then_alternative" {
+		repeated := ToolCall{ID: "call-repeated", Type: "function"}
+		repeated.Function.Name = "workspace_action"
+		repeated.Function.Arguments = `{"operation":"read","path":"notes.md","purpose":"换个说法再次读取"}`
+		alternative := ToolCall{ID: "call-alternative", Type: "function"}
+		alternative.Function.Name = "save_report"
+		alternative.Function.Arguments = `{"content":"# 无需读取项目的替代方案"}`
+		return modelResult{ToolCalls: []ToolCall{repeated, alternative}}, nil
+	}
 	if round == 1 {
 		if m.name == "two_tools" {
 			failed := ToolCall{ID: "call-failed", Type: "function"}
@@ -43,6 +52,13 @@ func (m *scriptedModel) StreamTools(_ context.Context, _ Settings, messages []Ch
 		call.Function.Name = m.name
 		if m.name == "workspace_action" {
 			call.Function.Arguments = `{"operation":"list","path":".","purpose":"查看项目文件"}`
+		} else if m.name == "denied_then_alternative" {
+			call.Function.Name = "workspace_action"
+			call.Function.Arguments = `{"operation":"read","path":"notes.md","purpose":"查看项目文件"}`
+			otherFailure := ToolCall{ID: "call-other-failure", Type: "function"}
+			otherFailure.Function.Name = "unknown_tool"
+			otherFailure.Function.Arguments = `{}`
+			return modelResult{ToolCalls: []ToolCall{call, otherFailure}}, nil
 		} else {
 			call.Function.Arguments = `{"content":"# Go 报告"}`
 		}
@@ -68,6 +84,66 @@ func TestAnyToolFailureInSameRoundStopsFurtherToolCalls(t *testing.T) {
 	}
 	if !strings.Contains(model.prompts[1], "最近一次工具失败") {
 		t.Fatal("未告知模型本轮工具失败")
+	}
+}
+func TestDeniedWorkspaceActionTriesAlternativeWithoutRepeatingPath(t *testing.T) {
+	s, closeStore := testServer(t)
+	defer closeStore()
+	model := &scriptedModel{name: "denied_then_alternative"}
+	s.model = model
+	id := createTestChat(t, s)
+	taskID := "44444444-4444-4444-8444-444444444444"
+	events := []map[string]any{}
+	done := make(chan struct{})
+	var answer modelResult
+	var steps []ToolStep
+	var runErr error
+	go func() {
+		answer, steps, runErr = s.runAgent(t.Context(), []ChatTurn{{Role: "user", Content: "读取文件并给我方案"}},
+			chatInput{WorkspaceEnabled: true}, nil, Settings{Provider: "deepseek"}, id,
+			"markdown", taskID, func(event map[string]any) error { events = append(events, event); return nil })
+		close(done)
+	}()
+	var pending *pendingWorkspace
+	deadline := time.After(3 * time.Second)
+	for pending == nil {
+		s.pendingMu.Lock()
+		for _, entry := range s.pending {
+			pending = entry
+		}
+		s.pendingMu.Unlock()
+		if pending != nil {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("未请求用户确认")
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	pending.result <- map[string]any{"error": "用户拒绝本次文件操作", "code": "user_denied", "executed": false}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("拒绝后没有继续寻找替代办法")
+	}
+	if runErr != nil || answer.Reply != "操作完成" || len(steps) != 4 {
+		t.Fatalf("拒绝后的工具轮次异常：%v %q %+v", runErr, answer.Reply, steps)
+	}
+	requests := 0
+	for _, event := range events {
+		if event["type"] == "workspace_request" {
+			requests++
+		}
+	}
+	if requests != 1 || steps[2].Result.(map[string]any)["code"] != "user_denied" ||
+		steps[3].Result.(map[string]any)["download_url"] == nil {
+		t.Fatalf("重复请求了已拒绝路径或未采用替代办法：requests=%d steps=%+v", requests, steps)
+	}
+	if len(model.toolCounts) < 2 || model.toolCounts[1] == 0 ||
+		!strings.Contains(model.prompts[1], "替代办法") {
+		t.Fatalf("拒绝后没有给模型可用工具和替代指令：%v %v", model.toolCounts, model.prompts)
 	}
 }
 func TestAgentToolResultPersistsAndCanDownload(t *testing.T) {

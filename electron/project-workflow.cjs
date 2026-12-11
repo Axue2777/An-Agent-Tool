@@ -2,11 +2,10 @@ const { readdir, readFile, writeFile, mkdir, lstat, unlink, rename } = require('
 const { join, resolve, relative, isAbsolute, sep, dirname, basename } = require('node:path')
 const { createHash, randomUUID } = require('node:crypto')
 const { validPart, validChangeManifest } = require('./project-files.cjs')
+const { isTextCandidate, decodeTextBytes } = require('./text-files.cjs')
 
 const IGNORED = new Set(['.git', '.venv', 'venv', 'node_modules', 'dist', 'build',
   'release', 'records', '.agent-trash', '.next', '.nuxt', '__pycache__', '.idea', '.vscode', 'coverage'])
-const TEXT_EXT = /\.(?:py|js|mjs|cjs|ts|tsx|jsx|vue|html|css|scss|json|md|txt|yaml|yml|toml|sql|sh)$/i
-const TEXT_NAME = /^(?:Dockerfile|Makefile|\.gitignore|\.env\.example)$/i
 
 function digest(content) {
   return createHash('sha256').update(content, 'utf8').digest('hex')
@@ -33,8 +32,7 @@ async function scanProjectPaths(folder) {
       const path = prefix ? `${prefix}/${entry.name}` : entry.name
       if (path.length > 240 || entry.isSymbolicLink()) continue
       if (entry.isDirectory()) await visit(join(directory, entry.name), path)
-      else if (entry.isFile() && (TEXT_EXT.test(entry.name) || TEXT_NAME.test(entry.name))
-               && !/^(?:\.env|.*\.(?:pem|key|secret))$/i.test(entry.name)) found.push(path)
+      else if (entry.isFile() && isTextCandidate(entry.name)) found.push(path)
     }
   }
   await visit(folder)
@@ -66,7 +64,8 @@ async function snapshotProject(folder, { maxFiles = 120, maxBytes = 240000,
       const readmePath = await safeProjectPath(folder, readmeName)
       const info = await lstat(readmePath)
       if (info.isFile() && !info.isSymbolicLink() && info.size <= 100000) {
-        overview.readme = (await readFile(readmePath, 'utf8')).slice(0, 8000)
+        const raw = await readFile(readmePath)
+        if (decodeTextBytes(raw, { legacy: false })) overview.readme = raw.toString('utf8').slice(0, 8000)
       }
     } catch (error) {
       if (!['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) throw error
@@ -95,7 +94,9 @@ async function snapshotProject(folder, { maxFiles = 120, maxBytes = 240000,
       if (!info.isFile() || info.size > 150000 || bytes + info.size > maxBytes) {
         markOmitted(path); continue
       }
-      const content = await readFile(full, 'utf8')
+      const raw = await readFile(full)
+      if (!decodeTextBytes(raw, { legacy: false })) { markOmitted(path); continue }
+      const content = raw.toString('utf8')
       const length = Buffer.byteLength(content)
       if (bytes + length > maxBytes) { markOmitted(path); continue }
       const file = { path, content, sha256: digest(content) }

@@ -59,6 +59,8 @@ function createBackend(executable, onUnexpectedExit, options = {}) {
     if (options.staticDir) args.push('--static-dir', options.staticDir)
     child = spawn(executable, args, {
       cwd: dirname(executable), windowsHide: true, stdio: 'inherit',
+      env: { ...process.env, AGENT_BACKUP_TOKEN: options.backupToken || '',
+        AGENT_DESKTOP_DATA: options.desktopData || '' },
     })
     child.once('error', error => { failed = error })
     child.once('exit', (code, signal) => {

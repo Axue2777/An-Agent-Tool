@@ -1,7 +1,7 @@
 const { spawn, execFileSync } = require('node:child_process')
 const { readFile, lstat, access } = require('node:fs/promises')
 const { existsSync } = require('node:fs')
-const { join, dirname, basename, resolve } = require('node:path')
+const { join, dirname, basename, resolve, relative, isAbsolute } = require('node:path')
 const { createHash } = require('node:crypto')
 const { checkedPath } = require('./workspace-ops.cjs')
 const { validPart } = require('./project-files.cjs')
@@ -187,7 +187,19 @@ function createProjectRunner() {
       exit_code: outcome.exit?.code ?? null, timed_out: !!outcome.timedOut,
       output: entry.output }
   }
-  return { execute, stopAll }
+  // 只暴露本次由桌面端启动、且位于当前聊天工作区内的预览地址。
+  function previewFor(root) {
+    const base = resolve(root).toLowerCase()
+    for (const [directory, entry] of running) {
+      const rel = relative(base, directory)
+      if ((!rel || (rel !== '..' && !rel.startsWith('..\\') && !rel.startsWith('../') && !isAbsolute(rel)))
+          && entry.url && entry.child.exitCode === null) {
+        return { url: entry.url, directory, pid: entry.child.pid }
+      }
+    }
+    return null
+  }
+  return { execute, stopAll, previewFor }
 }
 
 module.exports = { prepareProjectRun, createProjectRunner }

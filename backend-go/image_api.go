@@ -157,9 +157,20 @@ func (s *Server) analyzeImage(w http.ResponseWriter, r *http.Request) {
 		sendError(w, 503, "无法读取 API 设置")
 		return
 	}
-	key := config.Keys["zhipu_key"]
+	provider := config.capabilityProvider("vision")
+	if provider == "" {
+		sendError(w, 422, "当前服务没有已接入的识图能力；请配置密钥或开启跨服务商辅助")
+		return
+	}
+	model, endpoint, key := "glm-5.3-flash", "https://open.bigmodel.cn/api/paas/v4/chat/completions", config.Keys["zhipu_key"]
+	if provider == "deepseek" {
+		model, endpoint = "deepseek-flash", "https://api.deepseek.com/chat/completions"
+		key = config.Keys["deepseek_key"]
+	} else if provider != "zhipu" {
+		model, endpoint, key = config.modelName(), strings.TrimRight(config.chatURL(), "/")+"/chat/completions", config.chatKey()
+	}
 	if key == "" {
-		sendError(w, 422, "请先配置智谱标准 API 密钥")
+		sendError(w, 422, "请先配置识图服务的 API 密钥")
 		return
 	}
 	folder := filepath.Join(s.dataRoot, "records", chatID, "attachments")
@@ -179,13 +190,19 @@ func (s *Server) analyzeImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	dataURL := "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(content)
-	payload := map[string]any{"model": "glm-5.3-flash", "messages": []any{map[string]any{
+	payload := map[string]any{"model": model, "messages": []any{map[string]any{
 		"role": "user", "content": []any{map[string]any{"type": "text", "text": input.Question},
 			map[string]any{"type": "image_url", "image_url": map[string]any{"url": dataURL}}},
 	}}}
-	raw, status, err := postZhipu(r.Context(), key, "https://open.bigmodel.cn/api/paas/v4/chat/completions", payload, 90*time.Second)
+	raw, status, err := postZhipu(r.Context(), key, endpoint, payload, 90*time.Second)
+	// 当前模型明确拒绝图片输入时，才按用户已开启的跨商设置重试智谱；鉴权、额度和繁忙错误不自动转发。
+	if err == nil && (status == 400 || status == 422) && provider != "zhipu" && config.FallbackEnabled && config.Keys["zhipu_key"] != "" {
+		provider, model, endpoint, key = "zhipu", "glm-5.3-flash", "https://open.bigmodel.cn/api/paas/v4/chat/completions", config.Keys["zhipu_key"]
+		payload["model"] = model
+		raw, status, err = postZhipu(r.Context(), key, endpoint, payload, 90*time.Second)
+	}
 	if err != nil || status != 200 {
-		sendError(w, 502, "智谱识图失败，请检查服务状态")
+		sendError(w, 502, provider+" 识图失败，请检查密钥、模型和服务状态")
 		return
 	}
 	var answer struct {
@@ -196,7 +213,7 @@ func (s *Server) analyzeImage(w http.ResponseWriter, r *http.Request) {
 		} `json:"choices"`
 	}
 	if json.Unmarshal(raw, &answer) != nil || len(answer.Choices) == 0 || strings.TrimSpace(answer.Choices[0].Message.Content) == "" {
-		sendError(w, 502, "智谱识图没有返回内容")
+		sendError(w, 502, provider+" 识图没有返回内容")
 		return
 	}
 	text := "识图：" + filename + "（" + input.FileID + "）" + string([]byte{10}) + input.Question
@@ -204,12 +221,12 @@ func (s *Server) analyzeImage(w http.ResponseWriter, r *http.Request) {
 		sendError(w, 500, "保存识图问题失败")
 		return
 	}
-	if err := s.store.saveAssistantTurn(r.Context(), chatID, answer.Choices[0].Message.Content, "", "zhipu", "glm-5.3-flash", "markdown"); err != nil {
+	if err := s.store.saveAssistantTurn(r.Context(), chatID, answer.Choices[0].Message.Content, "", provider, model, "markdown"); err != nil {
 		sendError(w, 500, "保存识图结果失败")
 		return
 	}
 	_ = s.appendRecord(chatID, "用户", text)
-	_ = s.appendRecord(chatID, "API 使用说明", "识图：智谱 / glm-5.3-flash")
+	_ = s.appendRecord(chatID, "API 使用说明", "识图："+provider+" / "+model)
 	_ = s.appendRecord(chatID, "助手", answer.Choices[0].Message.Content)
-	sendJSON(w, 200, map[string]any{"reply": answer.Choices[0].Message.Content, "provider": "zhipu", "model": "glm-5.3-flash"})
+	sendJSON(w, 200, map[string]any{"reply": answer.Choices[0].Message.Content, "provider": provider, "model": model})
 }

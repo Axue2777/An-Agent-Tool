@@ -34,6 +34,24 @@ func (s *Store) previousAttempt(ctx context.Context, chatID string, beforeID int
 	if status == "" {
 		return nil, nil
 	}
+	// 异常退出前已完成的工具步骤即时保存在 execution_runs，优先交给继续任务核对。
+	var runStatus, runSteps, runReason string
+	if runErr := s.db.QueryRowContext(ctx, `SELECT status,steps_json,error FROM execution_runs
+		WHERE conversation_id=? AND user_message_id=? ORDER BY started_at DESC LIMIT 1`, chatID, id).
+		Scan(&runStatus, &runSteps, &runReason); runErr == nil {
+		if runStatus == "interrupted" {
+			status = "interrupted"
+		}
+		if runSteps != "[]" {
+			steps = runSteps
+		}
+		if reason == "" {
+			reason = runReason
+		}
+	}
+	if steps == "" {
+		steps = "[]"
+	}
 	return map[string]any{"status": status, "request": request, "reason": reason, "tool_steps": json.RawMessage(steps)}, nil
 }
 

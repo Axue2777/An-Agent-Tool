@@ -19,6 +19,6 @@
     "dist:desktop": "npm run build:frontend && npm run build:backend && electron-builder --win nsis --x64 --publish never"
   },
   "name": "agent-workspace",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Agent desktop workspace"
 }

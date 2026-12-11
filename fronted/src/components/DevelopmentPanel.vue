@@ -17,6 +17,8 @@ const review = ref(null)
 const checkResult = ref(null)
 const gitState = ref(null)
 const gitDiff = ref('')
+const previewUrl = ref('')
+const previewImage = ref('')
 const skills = ref([])
 const selectedSkillIds = ref([])
 const skillDraft = ref({ id: '', name: '', description: '', instructions: '' })
@@ -134,6 +136,21 @@ async function inspectGit() {
   })
 }
 
+async function openPreview() {
+  await action(async () => {
+    const result = await window.agentDesktop.previewRunningProject(props.conversationId)
+    previewUrl.value = result.url
+    previewImage.value = ''
+  }, '已打开项目预览窗口。')
+}
+
+async function capturePreview() {
+  await action(async () => {
+    const result = await window.agentDesktop.captureProjectPreview(props.conversationId)
+    previewImage.value = result.data_url
+  }, '已截取当前项目页面。')
+}
+
 function editSkill(item) {
   skillDraft.value = { id: item.id, name: item.name, description: item.description,
     instructions: item.instructions }
@@ -242,6 +259,17 @@ onMounted(() => { load().catch(cause => { error.value = cause.message }) })
           <p v-if="gitState">分支：{{ gitState.branch }}</p>
           <pre v-if="gitState">{{ gitState.status || '工作区无改动' }}{{ '\n' }}{{ gitState.diff_stat }}</pre>
           <details v-if="gitDiff"><summary>查看 Git 差异</summary><pre>{{ gitDiff }}</pre></details>
+        </section>
+
+        <section v-if="desktop && project">
+          <h3>运行页面预览</h3>
+          <p>项目启动并输出本机网页地址后，可在独立窗口检查实际页面。</p>
+          <div class="development-actions">
+            <button type="button" :disabled="working || busy" @click="openPreview">打开预览</button>
+            <button type="button" :disabled="working || busy || !previewUrl" @click="capturePreview">截取页面</button>
+          </div>
+          <p v-if="previewUrl">{{ previewUrl }}</p>
+          <img v-if="previewImage" :src="previewImage" alt="当前项目页面截图" class="development-preview-image" />
         </section>
 
         <section>

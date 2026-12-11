@@ -17,7 +17,7 @@ const form = reactive({
   openai_model: 'gpt-5-mini', gemini_model: 'gemini-3.8-flash',
   custom_model: 'custom-model',
   qwen_base_url: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
-  custom_base_url: '', search_enabled: false, share_chat_key: false,
+  custom_base_url: '', search_enabled: false, fallback_enabled: false, share_chat_key: false,
 })
 const keys = reactive({ deepseek_key: '', zhipu_key: '', qwen_key: '',
   openai_key: '', gemini_key: '', custom_key: '' })
@@ -44,11 +44,14 @@ const dirty = computed(() => JSON.stringify(form) !== baseline.value
   || Object.values(keys).some(Boolean) || Object.values(clearKeys).some(Boolean))
 const searchNote = computed(() => {
   if (!form.search_enabled) return '联网搜索已禁用，本轮仅使用聊天模型 API。'
-  return '搜索使用智谱标准 API 密钥；聊天使用当前选中的模型密钥。两种接口分别计费。'
+  if (form.provider === 'deepseek') return '聊天、联网搜索和识图优先使用 DeepSeek 密钥；生图仅在你开启跨服务商辅助并配置智谱后可用。'
+  if (form.provider === 'zhipu') return '聊天、搜索、识图和生图优先使用智谱密钥。'
+  return form.fallback_enabled ? '当前聊天 API 的搜索尚未接入，允许使用你配置的智谱密钥搜索。'
+    : '当前聊天 API 的搜索尚未接入；开启跨服务商辅助并配置智谱后可用。'
 })
 
 function changeProvider() {
-  // 切换聊天模型时保留联网选择，搜索仍使用单独配置的智谱密钥。
+  // 切换聊天模型时保留联网选择；DeepSeek 模式自动复用自己的聊天密钥。
   form.share_chat_key = form.provider === 'zhipu'
 }
 
@@ -193,8 +196,8 @@ onMounted(async () => {
             :disabled="clearKeys[activeKey]" placeholder="留空保留原密钥" />
           <span class="api-check"><input v-model="clearKeys[activeKey]" type="checkbox" />清除已保存密钥</span>
         </label>
-        <!-- 聊天使用其他服务商时，也能单独填写智谱识图和生图密钥。 -->
-        <label v-if="form.provider !== 'zhipu'">
+        <!-- 跨商辅助默认关闭；只有用户明确开启时才显示辅助服务的密钥输入。 -->
+        <label v-if="form.provider !== 'zhipu' && form.fallback_enabled">
           智谱搜索、识图与生图密钥（可选）：{{ saved.has_zhipu_key ? '已保存' : '未配置' }}
           <input v-model="keys.zhipu_key" type="password" maxlength="256"
             autocomplete="new-password" :disabled="clearKeys.zhipu_key"
@@ -205,11 +208,17 @@ onMounted(async () => {
         <p v-if="form.provider === 'custom'" class="api-note">自定义接口会接收你填写的密钥和聊天内容，请确认 Base URL 属于你信任的服务商。</p>
       </fieldset>
       <fieldset :disabled="working || busy || !loaded">
+        <legend>跨服务商辅助</legend>
+        <label class="api-check"><input v-model="form.fallback_enabled" type="checkbox" />允许当前 API 不支持某项能力时，自动调用已配置的智谱 API</label>
+        <p class="api-note">关闭时只调用当前服务商的已接入能力。开启后，生图或尚未接入的搜索可把相应描述发给智谱；当前识图模型明确不支持图片时，也可将你确认的图片再发给智谱。两家分别计费，聊天内容不会整段自动转发。</p>
+        <p class="api-note">当前实际路由：搜索 {{ saved.search_provider || '未接入' }}；识图 {{ saved.vision_provider || '未接入' }}；生图 {{ saved.image_provider || '未接入' }}。保存后更新。</p>
+      </fieldset>
+      <fieldset :disabled="working || busy || !loaded">
         <legend>联网搜索</legend>
         <label class="api-check"><input v-model="form.search_enabled" type="checkbox"
           />允许联网搜索</label>
         <p class="api-note">{{ searchNote }}</p>
-        <p class="api-note">智谱须使用有对应接口权限的标准 API 密钥；编程套餐密钥不保证通用。开启搜索不代表每轮都会调用，实际执行见聊天工具记录。</p>
+        <p class="api-note">{{ form.provider === 'deepseek' ? 'DeepSeek 搜索需要同一密钥具备搜索接口权限和余额。' : '智谱须使用有对应接口权限的标准 API 密钥；编程套餐密钥不保证通用。' }}开启搜索不代表每轮都会调用，实际执行见聊天工具记录。</p>
       </fieldset>
       <p v-if="failure" class="api-error" role="alert">{{ failure }}</p>
       <p v-if="notice" class="api-note" role="status">{{ notice }}</p>

@@ -10,6 +10,7 @@ import (
 )
 
 var permissionOperations = map[string]bool{
+	"find_project": true, "select_project": true, "create_project_folder": true,
 	"list": true, "search": true, "read": true, "write": true, "mkdir": true,
 	"move": true, "copy": true, "delete": true, "save_artifact": true,
 	"run": true, "terminal": true,

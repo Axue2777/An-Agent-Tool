@@ -2,6 +2,7 @@ const { readdir, lstat, readFile, writeFile, mkdir, rename, cp, open } = require
 const { resolve, relative, isAbsolute, sep, dirname, basename, join } = require('node:path')
 const { randomUUID, createHash } = require('node:crypto')
 const { validPart } = require('./project-files.cjs')
+const { isTextCandidate, decodeTextBytes } = require('./text-files.cjs')
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex')
 
@@ -85,11 +86,11 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
         if (checked >= 5000 || checkedBytes >= 240 * 1024 * 1024 || matches.length >= 60) {
           truncated = true; return
         }
-        if (entry.name.startsWith('.') || skipped.has(entry.name.toLowerCase())) continue
+        if (skipped.has(entry.name.toLowerCase())) continue
         const child = join(directory, entry.name)
         if (entry.isDirectory()) { await walk(child); continue }
         if (!entry.isFile()) continue
-        if (!/\.(?:py|js|cjs|mjs|ts|tsx|jsx|vue|json|md|txt|html|css|scss|yml|yaml|toml|ini|sh|ps1)$/i.test(entry.name)) continue
+        if (!isTextCandidate(entry.name)) continue
         checked += 1
         let file
         try { file = await lstat(child) }
@@ -100,13 +101,15 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
         if (file.size > 1_000_000) continue
         if (checkedBytes + file.size > 240 * 1024 * 1024) { truncated = true; return }
         checkedBytes += file.size
-        let content
-        try { content = await readFile(child, 'utf8') }
+        let raw
+        try { raw = await readFile(child) }
         catch (error) {
           if (['EACCES', 'EPERM', 'ENOENT'].includes(error.code)) { truncated = true; continue }
           throw error
         }
-        const lines = content.split(/\r?\n/)
+        const decoded = decodeTextBytes(raw)
+        if (!decoded) continue
+        const lines = decoded.content.split(/\r?\n/)
         for (let index = 0; index < lines.length; index++) {
           if (!lines[index].toLocaleLowerCase().includes(needle)) continue
           matches.push({ path: relative(root, child).split(sep).join('/'),
@@ -150,7 +153,10 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
       for (let trim = 0; trim <= 3; trim++) {
         if (bytesRead - trim <= 0) break
         try {
-          content = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, bytesRead - trim))
+          const decoded = decodeTextBytes(bytes.subarray(0, bytesRead - trim), { legacy: false })
+          if (!decoded) continue
+          content = decoded.content
+          encoding = decoded.encoding
           consumed = bytesRead - trim
           break
         } catch { /* 末尾可能截断了 UTF-8 字符，最多回退 3 字节 */ }
@@ -166,10 +172,11 @@ async function executeWorkspaceAction(root, args, artifactBytes) {
     }
     const bytes = await readFile(path)
     let content, encoding, chunkSize
-    try {
-      content = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
-      encoding = 'utf-8'; chunkSize = 8000
-    } catch {
+    const decoded = decodeTextBytes(bytes)
+    if (decoded) {
+      content = decoded.content
+      encoding = decoded.encoding; chunkSize = 8000
+    } else {
       content = bytes.toString('base64')
       encoding = 'base64'; chunkSize = 4000
     }

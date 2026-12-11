@@ -6,6 +6,7 @@ import MemoryPanel from './components/MemoryPanel.vue'
 import DevelopmentPanel from './components/DevelopmentPanel.vue'
 import ApiSettings from './components/ApiSettings.vue'
 import ThemeSettings from './components/ThemeSettings.vue'
+import UsagePanel from './components/UsagePanel.vue'
 import { Copy, Check, Square } from '@lucide/vue'
 import { marked } from 'marked'
 import { readChatStream } from './chat_stream'
@@ -19,6 +20,8 @@ const isolatedMemoryEnabled = ref(true)
 const sharedMemoryEnabled = ref(false)
 const showProjectPanel = ref(false)
 const showDevelopmentPanel = ref(false)
+const showUsagePanel = ref(false)
+const latestRun = ref(null)
 const activeDevelopmentTask = ref(null)
 const showPersonaEditor = ref(false)
 const personaDraft = ref('')
@@ -34,6 +37,8 @@ const thinkingEnabled = ref(false)
 const currentProvider = ref('deepseek')
 const currentModel = ref('deepseek-flash')
 const imageAvailable = ref(false)
+const visionProvider = ref('')
+const visionFallback = ref(false)
 const desktopAvailable = Boolean(window.agentDesktop)
 const permissionMode = ref('manual')
 const permissionModeSaving = ref(false)
@@ -43,6 +48,13 @@ const pendingProjectRead = ref(null)
 const pendingPickedFileRead = ref(null)
 const workspaceActionBusy = ref(false)
 const currentProject = ref(null)
+const agentDrive = ref('')
+const availableDrives = ref([])
+const workspaceQuery = ref('')
+const workspaceCandidates = ref([])
+const workspaceSearching = ref(false)
+const workspaceScanNote = ref('')
+const backupBusy = ref(false)
 const inputFormat = ref('markdown')
 const outputFormat = ref('markdown')
 const formatSaving = ref(false)
@@ -52,16 +64,22 @@ const projectPreview = ref(null)
 const projectRepairAttempts = ref(0)
 const messages = ref([])
 const loading = ref(false)
+const retryQuestion = ref(null)
 // 只针对当前聊天的最后一次未完成任务显示“继续”；刷新后从数据库消息恢复。
 const resumeCandidate = computed(() => {
-  const last = messages.value.at(-1)
+  if (retryQuestion.value?.chatId === conversationId.value) return retryQuestion.value
+  const last = messages.value[messages.value.length - 1]
   if (!last) return null
   const stopped = last.role === 'assistant' && last.content === '对话内容被主动停止'
-  if (!stopped && !last.failed) return null
+  const interrupted = last.role === 'user' && latestRun.value?.user_message_id === last.id
+    && ['interrupted', 'failed', 'stopped'].includes(latestRun.value.status)
+  // 连接提前结束时后端可能来不及写失败状态；末尾只有用户消息也可显式继续。
+  const incomplete = last.role === 'user' && !loading.value
+  if (!stopped && !last.failed && !interrupted && !incomplete) return null
   const question = [...messages.value].reverse().find(message => message.role === 'user')
   return question ? { question: question.content,
-    status: stopped ? '主动停止' : '执行失败',
-    reason: question.failure_reason || '' } : null
+    status: stopped ? '主动停止' : interrupted || incomplete ? '运行中断' : '执行失败',
+    reason: question.failure_reason || latestRun.value?.error || '' } : null
 })
 // 控制下一次发送是否允许联网搜索。
 const webSearchEnabled = ref(true)
@@ -71,7 +89,9 @@ const searchAvailable = ref(false)
 function applyApiSettings(settings) {
   currentProvider.value = settings.provider
   currentModel.value = settings[`${settings.provider}_model`] || ''
-  imageAvailable.value = !!settings.has_zhipu_key
+  visionProvider.value = settings.vision_provider || ''
+  visionFallback.value = !!settings.fallback_enabled && visionProvider.value !== 'zhipu' && !!settings.has_zhipu_key
+  imageAvailable.value = !!visionProvider.value
   if (settings.provider !== 'deepseek') thinkingEnabled.value = false
   searchAvailable.value = settings.search_enabled && settings.search_configured
   webSearchEnabled.value = searchAvailable.value
@@ -199,9 +219,11 @@ async function inspectImage(file) {
   const question = window.prompt(`想了解“${file.filename}”的什么内容？`, '请描述这张图片的内容和重要细节。')
   if (!question?.trim()) return
   // 对话框明确告知图片名与接收方，取消时不会发生网络上传。
-  if (!window.confirm(`将“${file.filename}”发送给智谱视觉 API 识图？`)) return
+  const receiver = visionProvider.value
+  const fallbackNotice = visionFallback.value ? '若该模型明确不支持图片输入，会再发送给智谱。' : ''
+  if (!receiver || !window.confirm(`将“${file.filename}”发送给${receiver}视觉 API 识图？${fallbackNotice}`)) return
   loading.value = true
-  progress.value = '正在使用智谱识图…'
+  progress.value = `正在使用${receiver}识图…`
   error.value = ''
   try {
     const data = await requestJson(`/chat/history/${conversationId.value}/analyze-image`, {
@@ -332,6 +354,13 @@ async function refreshDevelopmentTask() {
   }
 }
 
+async function refreshLatestRun() {
+  const id = conversationId.value
+  if (!id) { latestRun.value = null; return }
+  const data = await requestJson(`/chat/history/${encodeURIComponent(id)}/runs`)
+  if (conversationId.value === id) latestRun.value = data.runs?.[0] || null
+}
+
 function continueDevelopmentTask(task) {
   if (!task || loading.value) return
   showDevelopmentPanel.value = false
@@ -340,16 +369,20 @@ function continueDevelopmentTask(task) {
 }
 
 watch(conversationId, () => {
+  retryQuestion.value = null
   // 切换聊天立即清空旧项目，异步读取完成前不会把上一聊天的项目带入本轮请求。
   currentProject.value = null
+  workspaceCandidates.value = []
   projectCheckpoints.value = []
   showProjectPanel.value = false
   showDevelopmentPanel.value = false
   activeDevelopmentTask.value = null
+  latestRun.value = null
   projectPreview.value = null
   projectCheckResult.value = null
   refreshProjectInfo().catch(cause => { error.value = `读取项目信息失败：${cause.message}` })
   refreshDevelopmentTask().catch(cause => { error.value = `读取开发任务失败：${cause.message}` })
+  refreshLatestRun().catch(cause => { error.value = `读取任务状态失败：${cause.message}` })
 })
 
 async function chooseExistingProject() {
@@ -361,6 +394,69 @@ async function chooseExistingProject() {
       fileNotice.value = `当前聊天已选项目：${result.path}`
     }
   } catch (cause) { error.value = `选择项目失败：${cause.message}` }
+}
+
+// 只读取目录名称寻找候选；绑定时桌面主进程会再次弹窗确认完整路径。
+async function findProjectFromNeed() {
+  if (!desktopAvailable || !conversationId.value || workspaceSearching.value) return
+  workspaceSearching.value = true
+  workspaceCandidates.value = []
+  workspaceScanNote.value = ''
+  try {
+    const result = await window.agentDesktop.findWorkspaces(conversationId.value, workspaceQuery.value.trim())
+    workspaceCandidates.value = result.candidates || []
+    workspaceScanNote.value = result.truncated
+      ? `找到 ${workspaceCandidates.value.length} 个候选；扫描达到时间或数量上限。`
+      : `找到 ${workspaceCandidates.value.length} 个候选。`
+  } catch (cause) { error.value = `查找工作区失败：${cause.message}` }
+  finally { workspaceSearching.value = false }
+}
+
+// 磁盘范围由用户明确设置，模型只能在这个磁盘里寻找或创建项目。
+async function changeAgentDrive(event) {
+  const letter = event.target.value
+  if (!desktopAvailable || !letter || loading.value) return
+  try {
+    const saved = await window.agentDesktop.setAgentDrive(letter)
+    agentDrive.value = saved.drive
+    availableDrives.value = saved.available
+    workspaceCandidates.value = []
+    workspaceScanNote.value = `Agent 现在只会在 ${saved.drive} 寻找或创建项目。`
+  } catch (cause) {
+    error.value = `设置允许磁盘失败：${cause.message}`
+    event.target.value = agentDrive.value.slice(0, 1)
+  }
+}
+
+async function bindFoundProject(candidate) {
+  if (loading.value || workspaceSearching.value) return
+  try {
+    const result = await window.agentDesktop.bindFoundWorkspace(conversationId.value, candidate.token)
+    if (result.canceled) return
+    await refreshProjectInfo()
+    workspaceCandidates.value = []
+    fileNotice.value = `当前聊天已选工作项目文件夹：${result.path}`
+  } catch (cause) { error.value = `绑定工作区失败：${cause.message}` }
+}
+
+async function createDataBackup() {
+  if (!desktopAvailable || backupBusy.value || loading.value) return
+  backupBusy.value = true
+  try {
+    const result = await window.agentDesktop.createBackup()
+    if (!result.canceled) fileNotice.value = `备份已保存：${result.path}（不含 API 密钥）`
+  } catch (cause) { error.value = `备份失败：${cause.message}` }
+  finally { backupBusy.value = false }
+}
+
+async function restoreDataBackup() {
+  if (!desktopAvailable || backupBusy.value || loading.value) return
+  backupBusy.value = true
+  try {
+    const result = await window.agentDesktop.restoreBackup()
+    if (!result.canceled && result.restart_required) await window.agentDesktop.restartForRestore()
+  } catch (cause) { error.value = `恢复失败：${cause.message}` }
+  finally { backupBusy.value = false }
 }
 
 async function clearCurrentProject() {
@@ -928,13 +1024,14 @@ async function assessPendingWorkspaceAction(item) {
     if (pendingWorkspaceAction.value?.request_id !== item.request_id) return
     pendingWorkspaceAction.value.assessment = assessment
     progress.value = assessment.requires_approval
-      ? `等待你确认文件操作（风险 ${assessment.score}/10）…`
+      ? assessment.available === false ? '评分失败，等待你决定是否允许本次操作…'
+        : `等待你确认文件操作（风险 ${assessment.score}/10）…`
       : `AI 已评估为低风险（${assessment.score}/10），正在执行…`
     if (!assessment.requires_approval) queueMicrotask(() => answerWorkspaceAction(true, true))
   } catch (cause) {
     if (pendingWorkspaceAction.value?.request_id === item.request_id) {
       pendingWorkspaceAction.value.assessmentError = cause.message
-      progress.value = '权限评分失败，请重试或拒绝…'
+      progress.value = '操作校验失败，请检查路径后重试或拒绝…'
     }
   } finally {
     if (pendingWorkspaceAction.value?.request_id === item.request_id) {
@@ -947,7 +1044,8 @@ async function answerWorkspaceAction(allow, automatic = false) {
   const item = pendingWorkspaceAction.value
   if (!item || workspaceActionBusy.value || (allow && !item.assessment?.id)) return
   workspaceActionBusy.value = true
-  let result = { error: '用户拒绝本次文件操作' }
+  // 明确告知后端这是用户拒绝，而非工具故障；Agent 可改用其他办法，但不得重试同一路径。
+  let result = { error: '用户拒绝本次文件操作', code: 'user_denied', executed: false }
   try {
     if (allow && !stopping.value && activeTaskId.value === item.task_id) {
       result = await window.agentDesktop.workspaceAction(
@@ -1020,6 +1118,7 @@ async function send({ resume = false } = {}) {
     catch (cause) { error.value = `读取项目信息失败：${cause.message}`; return }
   }
   let projectContext = null
+  let projectReadDenied = false
   if (desktopAvailable && currentProject.value) {
     loading.value = true
     const purpose = text.slice(0, 300)
@@ -1042,22 +1141,27 @@ async function send({ resume = false } = {}) {
           purpose, assessment, resolve }
       })
     }
-    if (!decision.allow) { loading.value = false; progress.value = ''; return }
-    try {
-      const snapshot = await window.agentDesktop.readProject(
-        conversationId.value, purpose, `${currentProvider.value} / ${currentModel.value}`,
-        assessment.id, decision.approved)
-      if (snapshot.canceled) { loading.value = false; progress.value = ''; return }
-      projectContext = { project_name: snapshot.project_name, files: snapshot.files,
-        omitted: snapshot.omitted, omitted_count: snapshot.omitted_count,
-        total_files: snapshot.total_files, overview: snapshot.overview,
-        scan_truncated: snapshot.scan_truncated, unreadable_count: snapshot.unreadable_count }
-      if (snapshot.omitted_count || snapshot.scan_truncated || snapshot.unreadable_count) {
-        fileNotice.value = `本轮读取 ${snapshot.files.length} 个文件；${snapshot.omitted_count || 0} 个未收入快照` +
-          (snapshot.unreadable_count ? `，${snapshot.unreadable_count} 处无法读取` : '') +
-          (snapshot.scan_truncated ? '；目录扫描达到上限，可指定子目录继续读取' : '') + '。'
-      }
-    } catch (cause) { error.value = `读取项目失败：${cause.message}`; loading.value = false; progress.value = ''; return }
+    if (!decision.allow) {
+      projectReadDenied = true
+      fileNotice.value = '你拒绝了本轮项目读取；Agent 将寻找不需要访问该项目的办法。'
+    } else {
+      try {
+        const snapshot = await window.agentDesktop.readProject(
+          conversationId.value, purpose, `${currentProvider.value} / ${currentModel.value}`,
+          assessment.id, decision.approved)
+        if (snapshot.canceled) { loading.value = false; progress.value = ''; return }
+        projectContext = { project_name: snapshot.project_name, files: snapshot.files,
+          omitted: snapshot.omitted, omitted_count: snapshot.omitted_count,
+          total_files: snapshot.total_files, overview: snapshot.overview,
+          index_matches: snapshot.index?.matches || [],
+          scan_truncated: snapshot.scan_truncated, unreadable_count: snapshot.unreadable_count }
+        if (snapshot.omitted_count || snapshot.scan_truncated || snapshot.unreadable_count) {
+          fileNotice.value = `本轮读取 ${snapshot.files.length} 个文件；${snapshot.omitted_count || 0} 个未收入快照` +
+            (snapshot.unreadable_count ? `，${snapshot.unreadable_count} 处无法读取` : '') +
+            (snapshot.scan_truncated ? '；目录扫描达到上限，可指定子目录继续读取' : '') + '。'
+        }
+      } catch (cause) { error.value = `读取项目失败：${cause.message}`; loading.value = false; progress.value = ''; return }
+    }
     loading.value = false
   }
   // 旧聊天的相关片段由 Go 后端按关键词自动检索；文件读取仍沿用独立审批。
@@ -1079,6 +1183,7 @@ async function send({ resume = false } = {}) {
   stopping.value = false
 
   let backendCompleted = false
+  retryQuestion.value = null
   try {
     const response = await fetch('/chat/stream', {
       method: 'POST',
@@ -1091,7 +1196,9 @@ async function send({ resume = false } = {}) {
         conversation_id: conversationId.value,
         attachment_ids: pendingAttachmentIds.value,
         project_context: projectContext,
-        workspace_enabled: desktopAvailable && !!currentProject.value,
+        workspace_enabled: desktopAvailable && !projectReadDenied && !!(currentProject.value || agentDrive.value),
+        project_read_denied: projectReadDenied,
+        allowed_drive: currentProject.value ? '' : agentDrive.value,
         development_task_id: activeDevelopmentTask.value?.id || '',
       }),
     })
@@ -1103,6 +1210,7 @@ async function send({ resume = false } = {}) {
     let finishedData = null
     const toolNames = {
       read_attachment: '读取附件',
+      read_attachment_bytes: '检查原始文件字节',
       save_report: '生成报告',
       create_project: '制作代码项目',
       begin_project: '规划大型项目',
@@ -1110,6 +1218,7 @@ async function send({ resume = false } = {}) {
       finish_project: '完成大型项目',
       propose_project_changes: '提出代码改动',
       search_web: '联网搜索',
+      fetch_web_page: '核对网页正文',
       lookup_inventory: '查询资料库库存',
       search_knowledge: '检索资料库',
       save_presentation: '制作 PPT',
@@ -1173,6 +1282,16 @@ async function send({ resume = false } = {}) {
         progress.value = `正在${name}…`
       }
       if (event.type === 'tool_end') {
+        if (event.name === 'workspace_action' && !event.result?.error) {
+          if (event.result?.candidates) {
+            workspaceCandidates.value = event.result.candidates
+            workspaceScanNote.value = `Agent 在 ${event.result.drive} 找到 ${event.result.candidates.length} 个候选项目。`
+          }
+          if (['project_selected', 'project_created'].includes(event.result?.action)) {
+            workspaceCandidates.value = []
+            refreshProjectInfo().catch(cause => { error.value = cause.message })
+          }
+        }
         // 当前后端串行执行工具，找到对应的未完成项更新状态。
         const step = liveToolSteps.value.find(
           item => item.name === event.name && item.status === '执行中',
@@ -1215,7 +1334,7 @@ async function send({ resume = false } = {}) {
     })
     if (!completed) throw new Error('连接提前结束，未收到最终结果')
     // 生成物只写到当前聊天选中的文件夹；没有选文件夹时仍可手动下载。
-    if (desktopAvailable && currentProject.value && finishedData) {
+    if (desktopAvailable && currentProject.value && !projectReadDenied && finishedData) {
       for (const step of finishedData.tool_steps || []) {
         if (step.result?.manifest_url) {
           await saveGeneratedProject(step, `根据本轮问题创建项目：${text}`)
@@ -1248,6 +1367,8 @@ async function send({ resume = false } = {}) {
   } catch (err) {
     error.value = err.message
     if (!backendCompleted) {
+      retryQuestion.value = { chatId: conversationId.value, question: previous?.question || text,
+        status: '运行中断', reason: err.message }
       messages.value[userIndex] = { ...messages.value[userIndex], failed: true,
         failure_reason: err.message }
     }
@@ -1263,6 +1384,7 @@ async function send({ resume = false } = {}) {
       await loadHistory()
       await refreshFiles()
       await refreshDevelopmentTask()
+      await refreshLatestRun()
     } catch (err) {
       const warning = `历史列表刷新失败：${err.message}`
       error.value = error.value ? `${error.value}；${warning}` : warning
@@ -1317,7 +1439,7 @@ async function uploadAttachment(event) {
     pendingAttachmentIds.value.push(...documents.map(file => file.file_id))
     if (documents.length) fileNotice.value = `已选择 ${documents.length} 个文件；文件显示在上方文件框，发送后模型才会读取。`
     const images = uploaded.filter(file => file.kind === 'image')
-    if (images.length) fileNotice.value = `已上传 ${images.length} 张图片；在文件框点击“识图”才会发送给智谱。`
+    if (images.length) fileNotice.value = `已上传 ${images.length} 张图片；在文件框点击“识图”才会发送给${visionProvider.value || '已配置的视觉服务'}。`
     if (failed.length) error.value = `部分文件上传失败：${failed.join('；')}`
   } finally {
     loading.value = false
@@ -1354,6 +1476,11 @@ onMounted(async () => {
   if (desktopAvailable) {
     try { permissionMode.value = (await window.agentDesktop.getPermissionMode()).mode }
     catch (cause) { error.value = `读取权限模式失败：${cause.message}` }
+    try {
+      const scope = await window.agentDesktop.getAgentDrive()
+      agentDrive.value = scope.drive || ''
+      availableDrives.value = scope.available || []
+    } catch (cause) { error.value = `读取允许磁盘失败：${cause.message}` }
   }
 })
 
@@ -1372,7 +1499,7 @@ onUnmounted(() => clearTimeout(copyTimer))
         <!-- 品牌图标沿用网页标签和桌面安装包的同一设计。 -->
         <div class="sidebar-brand">
           <img src="/agent-workspace-icon.png" alt="" width="30" height="30" />
-          <strong>Agent 工作台 <small>v0.1.5</small></strong>
+          <strong>Agent 工作台 <small>v0.1.6</small></strong>
         </div>
         <button class="icon-button" @click="sidebarOpen = false"
           title="收起侧栏" aria-label="收起侧栏">‹</button>
@@ -1442,12 +1569,15 @@ onUnmounted(() => clearTimeout(copyTimer))
         </button>
         <!-- 项目选择和文件相关设置只从此入口进入，文件卡片负责展示结果。 -->
         <button v-if="desktopAvailable" type="button" class="assistant-edit"
-          :disabled="loading || !conversationId" @click="showProjectPanel = true"
+          :disabled="loading || !conversationId" @click="workspaceQuery ||= input.trim(); showProjectPanel = true"
           aria-label="项目与文件" :title="currentProject?.path || '为当前聊天选择项目'">
           项目与文件{{ currentProject ? ` · ${currentProject.name}` : '' }}
         </button>
         <ApiSettings :busy="loading" @updated="applyApiSettings" />
+        <button type="button" class="assistant-edit" @click="showUsagePanel = true">用量</button>
         <ThemeSettings />
+        <UsagePanel v-if="showUsagePanel" :conversation-id="conversationId || ''"
+          @close="showUsagePanel = false" />
         <button type="button" class="assistant-edit" title="资料库" aria-label="资料库"
           :disabled="loading || !conversationId" @click="showKnowledgePanel = true">
           资料库
@@ -1481,16 +1611,46 @@ onUnmounted(() => clearTimeout(copyTimer))
         <div v-if="showProjectPanel" class="persona-backdrop">
           <section class="persona-panel project-picker-panel" role="dialog" aria-modal="true" aria-label="项目与文件">
             <h2>项目与文件</h2>
-            <p>每段聊天只选一个工作项目文件夹，读取、修改、保存成果都使用这里。可选桌面或其他现有文件夹。</p>
+            <p>先选允许操作的磁盘。没有绑定项目时，也可以直接指定该磁盘内的文件路径；绑定项目后，操作限制在该项目中。</p>
             <p>当前文件夹：{{ currentProject?.path || '未选择' }}</p>
+            <label>允许 Agent 自动寻找和新建项目的磁盘
+              <select :value="agentDrive.slice(0, 1)" :disabled="loading" @change="changeAgentDrive">
+                <option value="" disabled>先选择一个磁盘</option>
+                <option v-for="letter in availableDrives" :key="letter" :value="letter">{{ letter }}:\\</option>
+              </select>
+            </label>
+            <p>未选择项目时，Agent 可直接在这个磁盘内读取或创建你指定路径的文件；逐项评分并确认。要运行项目或终端命令，仍需先绑定该项目。</p>
             <div class="project-controls">
               <button type="button" :disabled="loading" @click="chooseExistingProject">选择工作项目文件夹</button>
               <button type="button" :disabled="loading || !currentProject" @click="clearCurrentProject">解除文件夹绑定</button>
+            </div>
+            <form class="workspace-discovery" @submit.prevent="findProjectFromNeed">
+              <label>按需求查找工作区
+                <input v-model="workspaceQuery" maxlength="300" aria-label="工作区线索"
+                  placeholder="例如：Agent 项目、Vue 网站或文件夹名称" />
+              </label>
+              <button type="submit" :disabled="workspaceSearching || !workspaceQuery.trim()">
+                {{ workspaceSearching ? '正在查找…' : '查找候选目录' }}
+              </button>
+            </form>
+            <p v-if="workspaceScanNote" role="status">{{ workspaceScanNote }}</p>
+            <div v-if="workspaceCandidates.length" class="workspace-candidates">
+              <div v-for="candidate in workspaceCandidates" :key="candidate.token" class="workspace-candidate">
+                <div><strong>{{ candidate.name }}</strong><small>{{ candidate.path }}</small>
+                  <small>项目标记：{{ candidate.markers.join('、') || '无' }}</small></div>
+                <button type="button" :disabled="loading" @click="bindFoundProject(candidate)">选用此目录</button>
+              </div>
             </div>
             <h3>文件与检查</h3>
             <div class="project-controls">
               <button type="button" :disabled="loading || !currentProject" @click="showProjectPanel = false; checkCurrentProject()">运行项目检查</button>
               <button type="button" @click="openBackendLogs">打开后台日志</button>
+            </div>
+            <h3>数据备份</h3>
+            <p>备份聊天数据库、附件、主题和项目绑定；API 密钥仍保存在本机 Windows 凭据中，不会写入 ZIP。</p>
+            <div class="project-controls">
+              <button type="button" :disabled="loading || backupBusy" @click="createDataBackup">导出完整备份</button>
+              <button type="button" :disabled="loading || backupBusy" @click="restoreDataBackup">恢复备份并重启</button>
             </div>
             <h3>操作权限</h3>
             <label>Agent 文件权限模式
@@ -1546,6 +1706,18 @@ onUnmounted(() => clearTimeout(copyTimer))
       </Teleport>
       <!-- 模型和文件分开展示；历史模型是实际使用记录。 -->
       <div class="context-strip">
+        <section v-if="currentProject || workspaceCandidates.length || agentDrive" class="context-card" aria-label="当前项目">
+          <strong>◇ 当前项目</strong>
+          <span v-if="currentProject">{{ currentProject.name }} · {{ currentProject.path }}</span>
+          <span v-else>未绑定项目 · 允许磁盘 {{ agentDrive || '未设置' }}</span>
+          <div v-if="!currentProject && workspaceCandidates.length" class="workspace-candidates">
+            <small>Agent 找到的候选项目：</small>
+            <div v-for="candidate in workspaceCandidates" :key="candidate.token" class="workspace-candidate">
+              <span>{{ candidate.name }} · {{ candidate.path }}</span>
+              <button type="button" :disabled="loading" @click="bindFoundProject(candidate)">选用</button>
+            </div>
+          </div>
+        </section>
         <section class="context-card" aria-label="使用模型">
           <strong>✦ 模型</strong>
           <span>下一轮：{{ currentProvider }} · {{ currentModel }}</span>
@@ -1578,7 +1750,7 @@ onUnmounted(() => clearTimeout(copyTimer))
               <button v-if="file.source === '附件' && file.kind !== 'image'" type="button"
                 :disabled="loading" @click="selectAttachmentForNextTurn(file)">下轮读取</button>
               <button v-if="file.kind === 'image'" type="button" :disabled="loading || !imageAvailable"
-                :title="imageAvailable ? '将这张图片发送给智谱视觉 API' : '先在 API 设置中配置智谱密钥'"
+                :title="imageAvailable ? `将这张图片发送给${visionProvider}视觉 API` : '先在 API 设置中配置支持识图的密钥'"
                 @click="inspectImage(file)">识图</button>
               <button type="button" :disabled="loading" @click="removeDisplayedFile(file)">删除</button>
             </li>
@@ -1729,8 +1901,9 @@ onUnmounted(() => clearTimeout(copyTimer))
         role="dialog" aria-modal="false" aria-label="确认读取文件">
         <strong>允许读取这个文件？</strong>
         <p>文件：{{ pendingPickedFileRead.path }}</p>
-        <p>权限风险：{{ pendingPickedFileRead.assessment.score }}/10 · {{ pendingPickedFileRead.assessment.reason }}</p>
-        <p v-if="pendingPickedFileRead.assessment.score >= 7" role="alert">高风险警告：文件内容将发送给当前聊天模型，请核对文件名。</p>
+        <p v-if="pendingPickedFileRead.assessment.available === false" role="alert">评分失败，无法判断实际风险。请核对文件名：是否允许读取一次？</p>
+        <p v-else>权限风险：{{ pendingPickedFileRead.assessment.score }}/10 · {{ pendingPickedFileRead.assessment.reason }}</p>
+        <p v-if="pendingPickedFileRead.assessment.score >= 7 && pendingPickedFileRead.assessment.available !== false" role="alert">高风险警告：文件内容将发送给当前聊天模型，请核对文件名。</p>
         <p>用途：{{ pendingPickedFileRead.purpose }}</p>
         <p>接收方：{{ pendingPickedFileRead.provider }}</p>
         <div class="workspace-approval-actions">
@@ -1743,8 +1916,9 @@ onUnmounted(() => clearTimeout(copyTimer))
         <strong>Agent 请求读取当前项目</strong>
         <p>位置：{{ pendingProjectRead.path }}</p>
         <p>用途：{{ pendingProjectRead.purpose }}</p>
-        <p>权限风险：{{ pendingProjectRead.assessment.score }}/10 · {{ pendingProjectRead.assessment.reason }}</p>
-        <p v-if="pendingProjectRead.assessment.score >= 7" role="alert">高风险警告：请核对选中的项目目录，再决定是否读取。</p>
+        <p v-if="pendingProjectRead.assessment.available === false" role="alert">评分失败，无法判断实际风险。请核对项目目录：是否允许本轮读取？</p>
+        <p v-else>权限风险：{{ pendingProjectRead.assessment.score }}/10 · {{ pendingProjectRead.assessment.reason }}</p>
+        <p v-if="pendingProjectRead.assessment.score >= 7 && pendingProjectRead.assessment.available !== false" role="alert">高风险警告：请核对选中的项目目录，再决定是否读取。</p>
         <p>本轮快照最多读取 120 个文件、约 240 KB 内容；未收入快照的子文件可在你批准后继续逐个读取。</p>
         <div class="workspace-approval-actions">
           <button type="button" @click="answerProjectRead(false)">拒绝</button>
@@ -1756,8 +1930,9 @@ onUnmounted(() => clearTimeout(copyTimer))
         <strong>将生成文件保存到当前项目？</strong>
         <p>位置：{{ currentProject?.working_path || currentProject?.path }} / {{ pendingArtifactSave.path }}</p>
         <p>用途：{{ pendingArtifactSave.purpose }}</p>
-        <p>权限风险：{{ pendingArtifactSave.assessment.score }}/10 · {{ pendingArtifactSave.assessment.reason }}</p>
-        <p v-if="pendingArtifactSave.assessment.score >= 7" role="alert">高风险警告：请核对目标项目及文件名。</p>
+        <p v-if="pendingArtifactSave.assessment.available === false" role="alert">评分失败，无法判断实际风险。请核对目标文件：是否允许保存一次？</p>
+        <p v-else>权限风险：{{ pendingArtifactSave.assessment.score }}/10 · {{ pendingArtifactSave.assessment.reason }}</p>
+        <p v-if="pendingArtifactSave.assessment.score >= 7 && pendingArtifactSave.assessment.available !== false" role="alert">高风险警告：请核对目标项目及文件名。</p>
         <div class="workspace-approval-actions">
           <button type="button" @click="answerArtifactSave(false)">不保存</button>
           <button type="button" @click="answerArtifactSave(true)">允许保存一次</button>
@@ -1766,23 +1941,30 @@ onUnmounted(() => clearTimeout(copyTimer))
       <section v-if="pendingWorkspaceAction" class="workspace-approval-panel"
         role="dialog" aria-modal="false" aria-label="确认文件操作">
         <strong>Agent 请求{{ pendingWorkspaceAction.operation === 'read' ? '读取文件'
+          : pendingWorkspaceAction.operation === 'find_project' ? '寻找项目'
+          : pendingWorkspaceAction.operation === 'select_project' ? '绑定找到的项目'
+          : pendingWorkspaceAction.operation === 'create_project_folder' ? '创建项目目录'
           : pendingWorkspaceAction.operation === 'list' ? '查看目录'
           : pendingWorkspaceAction.operation === 'search' ? '搜索项目文件'
           : pendingWorkspaceAction.operation === 'run' ? '运行项目'
           : pendingWorkspaceAction.operation === 'terminal' ? '运行终端命令' : '操作文件' }}</strong>
         <p>{{ pendingWorkspaceAction.arguments.purpose }}</p>
+        <p v-if="pendingWorkspaceAction.assessment?.display_path">目标：{{ pendingWorkspaceAction.assessment.display_path }}</p>
         <p v-if="pendingWorkspaceAction.assessing">正在给本次操作评分…</p>
+        <p v-else-if="pendingWorkspaceAction.assessment?.available === false" role="alert">
+          评分失败，无法判断实际风险。请核对操作和路径：是否允许本次操作？
+        </p>
         <p v-else-if="pendingWorkspaceAction.assessment">
           权限风险：{{ pendingWorkspaceAction.assessment.score }}/10 · {{ pendingWorkspaceAction.assessment.reason }}
         </p>
-        <p v-if="pendingWorkspaceAction.assessment?.score >= 7" role="alert">
+        <p v-if="pendingWorkspaceAction.assessment?.score >= 7 && pendingWorkspaceAction.assessment?.available !== false" role="alert">
           高风险警告：此操作可能修改、删除或泄露文件，或运行代码。请核对路径和内容后决定。
         </p>
         <p v-if="pendingWorkspaceAction.assessmentError" role="alert">
-          评分失败：{{ pendingWorkspaceAction.assessmentError }}
-          <button type="button" @click="assessPendingWorkspaceAction(pendingWorkspaceAction)">重试评分</button>
+          操作校验失败：{{ pendingWorkspaceAction.assessmentError }}
+          <button type="button" @click="assessPendingWorkspaceAction(pendingWorkspaceAction)">重试校验</button>
         </p>
-        <p>位置：{{ currentProject?.working_path || currentProject?.path }} / {{ pendingWorkspaceAction.arguments.path }}</p>
+        <p>位置：{{ pendingWorkspaceAction.assessment?.display_path || (currentProject?.working_path || currentProject?.path || agentDrive) + ' / ' + pendingWorkspaceAction.arguments.path }}</p>
         <p v-if="pendingWorkspaceAction.operation === 'search'">搜索文字：{{ pendingWorkspaceAction.arguments.query }}</p>
         <p v-if="pendingWorkspaceAction.arguments.destination">目标：{{ pendingWorkspaceAction.arguments.destination }}</p>
         <p v-if="pendingWorkspaceAction.operation === 'run'">
@@ -1851,7 +2033,6 @@ onUnmounted(() => clearTimeout(copyTimer))
             <input
               class="upload-picker"
               type="file" multiple
-              accept=".txt,.md,.csv,.json,.py,.js,.ts,.vue,.html,.css,.xml,.yaml,.yml,.sql,.pdf,.docx,.xlsx,.pptx,.png,.jpg,.jpeg"
               :disabled="loading"
               aria-label="上传资料"
               @change="uploadAttachment"

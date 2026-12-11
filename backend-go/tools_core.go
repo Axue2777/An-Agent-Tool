@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -74,6 +75,49 @@ func (s *Server) readAttachment(ctx context.Context, chatID, fileID string, offs
 	}
 	return map[string]any{"file_id": fileID, "content": string(runes[offset:end]), "offset": offset,
 		"total_characters": len(runes), "next_offset": next, "finished": end == len(runes)}
+}
+
+// 原文件只在所属聊天内按 4 KB 读取；Base64 表示字节，不冒充已解析文本。
+func (s *Server) readAttachmentBytes(ctx context.Context, chatID, fileID string, offset int64) map[string]any {
+	if !uuidPattern.MatchString(fileID) || offset < 0 {
+		return toolError("附件编号或字节位置无效")
+	}
+	var filename string
+	err := s.store.db.QueryRowContext(ctx, "SELECT filename FROM attachments WHERE id=? AND conversation_id=?", fileID, chatID).Scan(&filename)
+	if errors.Is(err, sql.ErrNoRows) {
+		return toolError("当前会话中没有这个附件")
+	}
+	if err != nil {
+		return toolError("读取附件记录失败")
+	}
+	suffix := ".bin"
+	if ext := strings.ToLower(filepath.Ext(filename)); ext == ".png" || ext == ".jpg" || ext == ".jpeg" {
+		suffix = ext
+	}
+	file, err := os.Open(filepath.Join(s.dataRoot, "records", chatID, "attachments", fileID+suffix))
+	if err != nil {
+		return toolError("旧附件未保存原始字节，请重新上传")
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return toolError("附件原文件无法读取")
+	}
+	if offset >= info.Size() {
+		return toolError("字节位置超出文件范围")
+	}
+	buffer := make([]byte, 4096)
+	n, err := file.ReadAt(buffer, offset)
+	if err != nil && err != io.EOF {
+		return toolError("读取附件字节失败")
+	}
+	var next any
+	if offset+int64(n) < info.Size() {
+		next = offset + int64(n)
+	}
+	return map[string]any{"file_id": fileID, "encoding": "base64", "content": base64.StdEncoding.EncodeToString(buffer[:n]),
+		"offset": offset, "offset_unit": "byte", "total_bytes": info.Size(), "next_offset": next,
+		"finished": next == nil, "note": "原始字节分段，不代表已理解二进制格式"}
 }
 func (s *Server) lookupInventory(ctx context.Context, chatID, product string) map[string]any {
 	name := strings.TrimSpace(product)
@@ -180,7 +224,7 @@ func searchWeb(ctx context.Context, query, key, endpoint string) map[string]any 
 		return toolError("未配置搜索密钥，请打开 API 设置。")
 	}
 	requestBody, _ := json.Marshal(map[string]any{
-		"search_engine": "search_pro", "search_query": term, "count": 5,
+		"search_engine": "search_pro", "search_query": term, "count": 10,
 		"search_recency_filter": "noLimit", "content_size": "medium",
 	})
 	req, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(requestBody))
@@ -212,8 +256,9 @@ func searchWeb(ctx context.Context, query, key, endpoint string) map[string]any 
 		return toolError("智谱没有返回预期的搜索结果列表")
 	}
 	sources := []map[string]any{}
+	seen := map[string]bool{}
 	for _, item := range payload.Results {
-		if len(sources) >= 5 {
+		if len(sources) >= 10 {
 			break
 		}
 		var entry map[string]any
@@ -224,6 +269,13 @@ func searchWeb(ctx context.Context, query, key, endpoint string) map[string]any 
 		if !ok || !validSearchURL(link) {
 			continue
 		}
+		parsed, _ := url.Parse(link)
+		parsed.Fragment = ""
+		link = parsed.String()
+		if seen[link] {
+			continue
+		}
+		seen[link] = true
 		title, ok := entry["title"].(string)
 		if !ok || title == "" {
 			title = "未命名网页"

@@ -82,6 +82,9 @@ func main() {
 	if err := os.MkdirAll(filepath.Join(absoluteData, "logs"), 0700); err != nil {
 		log.Fatal(err)
 	}
+	if err := applyPendingRestore(absoluteData, os.Getenv("AGENT_DESKTOP_DATA")); err != nil {
+		log.Fatal("恢复备份失败，原数据未删除：", err)
+	}
 	logFile, err := os.OpenFile(filepath.Join(absoluteData, "logs", "backend.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		log.Fatal(err)

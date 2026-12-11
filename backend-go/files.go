@@ -179,7 +179,7 @@ func (s *Server) deleteAttachment(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	folder := filepath.Join(s.dataRoot, "records", chat, "attachments")
-	for _, suffix := range []string{".txt", ".png", ".jpg", ".jpeg"} {
+	for _, suffix := range []string{".txt", ".bin", ".png", ".jpg", ".jpeg"} {
 		if err := os.Remove(filepath.Join(folder, file+suffix)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			sendError(w, 500, "附件记录已删除，但磁盘文件清理失败")
 			return
